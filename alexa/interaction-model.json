@@ -1,0 +1,63 @@
+{
+  "interactionModel": {
+    "languageModel": {
+      "invocationName": "my jarvis",
+      "intents": [
+        {
+          "name": "AMAZON.CancelIntent",
+          "samples": []
+        },
+        {
+          "name": "AMAZON.HelpIntent",
+          "samples": []
+        },
+        {
+          "name": "AMAZON.StopIntent",
+          "samples": []
+        },
+        {
+          "name": "AMAZON.FallbackIntent",
+          "samples": []
+        },
+        {
+          "name": "JarvisIntent",
+          "slots": [
+            {
+              "name": "query",
+              "type": "AMAZON.SearchQuery"
+            }
+          ],
+          "samples": [
+            "jarvis {query}",
+            "hey jarvis {query}",
+            "ask {query}",
+            "tell me {query}",
+            "say {query}",
+            "explain {query}",
+            "describe {query}",
+            "define {query}",
+            "summarize {query}",
+            "what {query}",
+            "why {query}",
+            "who {query}",
+            "how {query}",
+            "when {query}",
+            "where {query}",
+            "which {query}",
+            "can you {query}",
+            "could you {query}",
+            "would you {query}",
+            "give me {query}",
+            "help me {query}",
+            "write {query}",
+            "calculate {query}",
+            "compare {query}",
+            "i want {query}",
+            "please {query}"
+          ]
+        }
+      ],
+      "types": []
+    }
+  }
+}
