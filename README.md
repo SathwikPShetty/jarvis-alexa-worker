@@ -1,6 +1,6 @@
 # Jarvis for Amazon Echo Dot (v2.0)
 
-Turn an **Amazon Echo Dot (4th Gen or any Echo device)** into a 24/7 personal **Jarvis** assistant powered by **Google Gemini**, **Cloudflare Workers + KV**, **Google Drive & Calendar**, and **Alexa Reminders**—with **zero extra hardware**, **no credit card**, and **no laptop/server needed** after setup.
+Turn an **Amazon Echo Dot (4th Gen or any Echo device)** into a 24/7 personal **Jarvis** assistant powered by **Google Gemini**, **Cloudflare Workers + KV**, **Google Drive, Calendar & Gmail**, and **Alexa Reminders**—with **zero extra hardware**, **no credit card**, and **no laptop/server needed** after setup.
 
 ---
 
@@ -17,13 +17,14 @@ Cloudflare Worker (src/index.js)
   ├──► Cloudflare KV (JARVIS_KV)         # Sub-second cache of About Me, Schedule, Tasks, Calendar
   ├──► Google Gemini (gemini-flash-lite-latest + Function Calling)
   ├──► Alexa Reminders API               # Sets & lists real spoken Echo Dot reminders
-  └──► Google Apps Script (Code.gs)      # Reads/writes Drive "Jarvis" pages, searches Drive & Calendar
+  └──► Google Apps Script (Code.gs)      # Drive pages, Calendar, Gmail send & contact lookup
 ```
 
 ### Features
 * **24/7 Cloud Uptime:** Runs on Cloudflare's free Workers + KV tier even when your PC is off.
-* **Personal "Pages" in Google Drive:** Reads and updates Google Docs inside your `Jarvis/` Drive folder (`About Me`, `Schedule`, `Tasks`, plus any custom Docs you add) and searches across your Drive.
+* **Personal "Pages" in Google Drive:** Reads and updates Google Docs inside your `Jarvis/` Drive folder (`About Me`, `Schedule`, `Tasks`, `Contacts`, plus any custom Docs you add) and searches across your Drive.
 * **Google Calendar Awareness:** Checks upcoming events and creates new calendar events by voice.
+* **Voice-to-Email (Gmail):** Parses spoken email addresses (*"john dot doe at gmail dot com"*) or looks up names from your `Contacts` Doc / recent Gmail, reads back a draft, and sends only after you say **"Yes"**.
 * **Task-to-Reminder Pipeline:** Add a task to your `Tasks` Doc and set a real spoken Echo Dot reminder in one sentence (*"Remind me to submit the report at 7 PM"*).
 * **British Jarvis Voice & Multi-Turn Memory:** Speaks with Amazon Polly `Brian` (`en-GB`) SSML and remembers up to 10 turns per session.
 
@@ -55,6 +56,7 @@ Cloudflare Worker (src/index.js)
    * **Personal Context & Pages:** *"Who am I?"*, *"Read my Tasks page"*, *"Search my Drive for internship notes"*
    * **Schedule & Calendar:** *"What's on my schedule today?"*, *"Am I free Friday afternoon?"*, *"Schedule a study block tomorrow at 6 PM"*
    * **Tasks & Reminders:** *"Add 'buy groceries' to my tasks and remind me at 7 PM"*, *"Remind me to stretch in 20 minutes"*, *"Check my reminders"*
+   * **Send Emails:** *"Send an email to john dot doe at gmail dot com saying I will be 10 minutes late"* (or *"Email Rahul..."* using your `Contacts` Doc), then say **"Yes"** to confirm or **"No"** to discard
    * **Manual Sync:** *"Sync my Google Drive pages"* (also refreshes automatically in the background every 5 minutes)
 4. Say **"stop"**, **"cancel"**, **"exit"**, or **"goodbye"** to close the session.
 
@@ -81,12 +83,13 @@ Cloudflare Worker (src/index.js)
 3. Open **Project Settings (gear icon) → Script Properties → Add script property**:
    * **Property:** `GAS_SECRET`
    * **Value:** any long random secret string you choose
-4. Click **Deploy → New deployment → Web app**:
+4. In the top editor dropdown, select **`authorizeGmail`** and click **Run** once to grant Drive, Docs, Calendar, and Gmail permissions (click **Advanced → Allow**).
+5. Click **Deploy → New deployment → Web app**:
    * **Execute as:** `Me`
    * **Who has access:** `Anyone`
-5. Authorize Drive, Docs, and Calendar permissions and copy the `/exec` Web App URL.
+6. Copy the `/exec` Web App URL. *(Whenever you update `Code.gs` later, use **Deploy → Manage deployments → Edit → Version: `New version` → Deploy** so the URL stays the same.)*
 
-*(On first sync, the script automatically creates a `Jarvis` folder in your Google Drive containing `About Me`, `Schedule`, and `Tasks` Docs—edit them anytime from Google Docs!)*
+*(On first sync, the script automatically creates a `Jarvis` folder in your Google Drive containing `About Me`, `Schedule`, `Tasks`, and `Contacts` Docs—edit them anytime from Google Docs!)*
 
 ---
 
