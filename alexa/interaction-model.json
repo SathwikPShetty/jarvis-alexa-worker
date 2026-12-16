@@ -30,6 +30,10 @@
           "samples": [
             "jarvis {query}",
             "hey jarvis {query}",
+            "remind me {query}",
+            "set a reminder {query}",
+            "check {query}",
+            "list {query}",
             "ask {query}",
             "tell me {query}",
             "say {query}",
