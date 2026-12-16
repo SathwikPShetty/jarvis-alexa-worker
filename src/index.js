@@ -1,4 +1,4 @@
-const GEMINI_MODELS = ["gemini-flash-lite-latest", "gemini-flash-latest"];
+const GEMINI_MODELS = ["gemini-flash-lite-latest", "gemini-2.5-flash-lite", "gemini-flash-latest"];
 const DEFAULT_TIMEZONE = "Asia/Kolkata";
 const SNAPSHOT_KV_KEY = "jarvis:snapshot:v1";
 const MEMORY_KV_KEY = "jarvis:memory:v1";
@@ -11,7 +11,7 @@ const BASE_SYSTEM_PROMPT =
   "You are JARVIS, Tony Stark's AI assistant. " +
   "Be concise (1 to 3 short sentences), helpful, and slightly witty, addressing the user as Sir. " +
   "Output ONLY plain spoken text—never use markdown, asterisks, bullet points, or emojis. " +
-  "You have access to the user's Google Drive 'Jarvis' pages (About Me, Schedule, Tasks, Contacts, Memory, etc.), Google Calendar, Gmail, Echo Dot Reminders, and Long-Term Memory. " +
+  "USER CONTEXT already includes About Me, Schedule, Tasks, Contacts, Long-Term Memory, and upcoming 48h Calendar events—answer directly from USER CONTEXT whenever possible instead of calling get_drive_page or get_calendar_events (only call those for pages not shown in USER CONTEXT or dates beyond tomorrow). " +
   "When the user explicitly asks you to remember or note a fact/preference, call remember_fact. " +
   "When they ask you to forget something from memory, call forget_memory. " +
   "When the user adds a task, call update_drive_page on 'Tasks' with mode='append' and content='- [ ] <task>'. " +
@@ -267,9 +267,9 @@ async function getCachedSnapshot(env, ctx) {
   if (!env.JARVIS_KV) return null;
   const cached = await env.JARVIS_KV.get(SNAPSHOT_KV_KEY, "json");
   if (!cached) {
-    // First-ever cold boot: fetch synchronously if quick, or populate in background
-    const fresh = await refreshSnapshot(env);
-    return fresh;
+    // Do not block the voice turn if Apps Script is cold; populate in background
+    ctx?.waitUntil(refreshSnapshot(env));
+    return null;
   }
   const age = Date.now() - Date.parse(cached.syncedAt || 0);
   if (!Number.isFinite(age) || age > SNAPSHOT_TTL_MS) {
@@ -814,7 +814,7 @@ async function callGemini(apiKey, contents, snapshot, memory, signal) {
     `Current local date and time: ${getLocalNowString()}.\n` +
     (ctxBlock ? `\n--- USER CONTEXT ---\n${ctxBlock}\n--- END CONTEXT ---` : "");
 
-  const payload = JSON.stringify({
+  const basePayload = {
     systemInstruction: { parts: [{ text: systemPrompt }] },
     contents,
     tools: GEMINI_TOOLS,
@@ -822,7 +822,7 @@ async function callGemini(apiKey, contents, snapshot, memory, signal) {
       temperature: 0.7,
       maxOutputTokens: 250,
     },
-  });
+  };
 
   let lastErr = null;
   for (let i = 0; i < GEMINI_MODELS.length; i++) {
@@ -830,7 +830,18 @@ async function callGemini(apiKey, contents, snapshot, memory, signal) {
     const isLast = i === GEMINI_MODELS.length - 1;
     const perTrySignal = isLast
       ? signal
-      : AbortSignal.any([signal, AbortSignal.timeout(2400)]);
+      : AbortSignal.any([signal, AbortSignal.timeout(5200)]);
+
+    const reqBody =
+      model === "gemini-flash-latest"
+        ? {
+            ...basePayload,
+            generationConfig: {
+              ...basePayload.generationConfig,
+              thinkingConfig: { thinkingBudget: 0 },
+            },
+          }
+        : basePayload;
 
     try {
       const res = await fetch(
@@ -842,7 +853,7 @@ async function callGemini(apiKey, contents, snapshot, memory, signal) {
             "Content-Type": "application/json",
             "x-goog-api-key": apiKey,
           },
-          body: payload,
+          body: JSON.stringify(reqBody),
         }
       );
 
@@ -850,18 +861,18 @@ async function callGemini(apiKey, contents, snapshot, memory, signal) {
         return res.json();
       }
       const errText = await res.text();
-      lastErr = new Error(`Gemini HTTP ${res.status}: ${errText.slice(0, 120)}`);
-      // Retry on transient overload / rate-limit errors with fallback model
-      if (!isLast && (res.status === 503 || res.status === 429 || res.status >= 500)) {
+      lastErr = new Error(`${model} HTTP ${res.status}: ${errText.slice(0, 120)}`);
+      // Retry on transient overload / rate-limit / unsupported model errors with fallback
+      if (!isLast && (res.status === 503 || res.status === 429 || res.status === 404 || res.status === 400 || res.status >= 500)) {
         continue;
       }
       throw lastErr;
     } catch (err) {
-      lastErr = err;
+      lastErr = new Error(`${model}: ${err?.name === "TimeoutError" ? "timed out" : err?.message || err}`);
       if (!isLast && !signal.aborted) {
         continue;
       }
-      throw err;
+      throw lastErr;
     }
   }
   throw lastErr || new Error("Gemini request failed.");
@@ -878,7 +889,7 @@ async function askGeminiWithTools(
   pendingEmail = null
 ) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 6500);
+  const timer = setTimeout(() => controller.abort(), 6800);
   const workingContents = [...history];
   const state = { pendingEmail, skipAutoExtract: false };
   let needsReminderPermission = false;
