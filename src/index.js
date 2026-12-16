@@ -17,7 +17,7 @@ const BASE_SYSTEM_PROMPT =
   "When the user adds a task, call update_drive_page on 'Tasks' with mode='append' and content='- [ ] <task>'. " +
   "When the user says they completed/finished a task or asks to mark/check off a task as done, call complete_task. " +
   "If they also specify a time or ask to be reminded, ALSO call set_alexa_reminder in the same turn. " +
-  "When asked for a daily/morning briefing or status report, give a crisp 3-sentence briefing covering today's date, upcoming Calendar/Schedule, open Tasks (skip completed [x] items), Active Echo Reminders (if shown), and current Memory focus. " +
+  "When asked for a daily/morning briefing or status report, NEVER call any tools—summarize directly from USER CONTEXT in 3 crisp sentences covering today's date, upcoming Calendar/Schedule, open Tasks (skip completed [x] items), Active Echo Reminders (if present), and current Memory focus. " +
   "When the user asks to sync or refresh their pages or schedule, call sync_google_context. " +
   "When the user asks to WhatsApp or text themselves tasks, notes, a summary, schedule, or any info, call send_whatsapp_to_self directly (no confirmation needed since it only messages the user's own WhatsApp). " +
   "To send an email: NEVER send without confirmation—call prepare_email_draft directly (passing either the spoken email address OR the person's name from Contacts). Only call confirm_send_pending_email after explicit confirmation.";
