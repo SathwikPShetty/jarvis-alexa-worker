@@ -1,13 +1,19 @@
-const GEMINI_MODEL = "gemini-flash-lite-latest";
+const GEMINI_MODELS = ["gemini-flash-lite-latest", "gemini-flash-latest"];
 const DEFAULT_TIMEZONE = "Asia/Kolkata";
 const SNAPSHOT_KV_KEY = "jarvis:snapshot:v1";
+const MEMORY_KV_KEY = "jarvis:memory:v1";
 const SNAPSHOT_TTL_MS = 5 * 60 * 1000;
+const MAX_SESSION_TURNS = 6;
+const MEMORY_COMPACT_CHAR_LIMIT = 1800;
+const MEMORY_COMPACT_NOTE_LIMIT = 8;
 
 const BASE_SYSTEM_PROMPT =
   "You are JARVIS, Tony Stark's AI assistant. " +
   "Be concise (1 to 3 short sentences), helpful, and slightly witty, addressing the user as Sir. " +
   "Output ONLY plain spoken text—never use markdown, asterisks, bullet points, or emojis. " +
-  "You have access to the user's Google Drive 'Jarvis' pages (About Me, Schedule, Tasks, Contacts, etc.), Google Calendar, Gmail, and Echo Dot Reminders. " +
+  "You have access to the user's Google Drive 'Jarvis' pages (About Me, Schedule, Tasks, Contacts, Memory, etc.), Google Calendar, Gmail, Echo Dot Reminders, and Long-Term Memory. " +
+  "When the user explicitly asks you to remember or note a fact/preference, call remember_fact. " +
+  "When they ask you to forget something from memory, call forget_memory. " +
   "When the user adds a task, call update_drive_page on 'Tasks' with mode='append' and content='- [ ] <task>'. " +
   "If they also specify a time or ask to be reminded, ALSO call set_alexa_reminder in the same turn. " +
   "When the user asks to sync or refresh their pages or schedule, call sync_google_context. " +
@@ -138,6 +144,28 @@ const GEMINI_TOOLS = [
         description: "Send the staged pending email draft ONLY after the user confirms.",
         parameters: { type: "OBJECT", properties: {} },
       },
+      {
+        name: "remember_fact",
+        description: "Explicitly save a durable personal fact, preference, or project context to long-term memory.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            fact: { type: "STRING", description: "Concise single-line fact to remember." },
+          },
+          required: ["fact"],
+        },
+      },
+      {
+        name: "forget_memory",
+        description: "Remove or forget notes/facts matching a topic from long-term memory.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            topic: { type: "STRING", description: "Keyword or topic to forget." },
+          },
+          required: ["topic"],
+        },
+      },
     ],
   },
 ];
@@ -250,29 +278,250 @@ async function getCachedSnapshot(env, ctx) {
   return cached;
 }
 
-function formatSnapshotContext(snapshot) {
-  if (!snapshot) return "";
+function formatSnapshotContext(snapshot, memory) {
   const sections = [];
-  if (Array.isArray(snapshot.availablePages) && snapshot.availablePages.length > 0) {
-    sections.push(`Available Jarvis Drive pages: ${snapshot.availablePages.join(", ")}`);
-  }
-  if (snapshot.pages) {
-    for (const [name, content] of Object.entries(snapshot.pages)) {
-      if (content && content.trim()) {
-        sections.push(`[Page: ${name}]\n${content.trim().slice(0, 1500)}`);
+  if (snapshot) {
+    if (Array.isArray(snapshot.availablePages) && snapshot.availablePages.length > 0) {
+      sections.push(`Available Jarvis Drive pages: ${snapshot.availablePages.join(", ")}`);
+    }
+    if (snapshot.pages) {
+      for (const [name, content] of Object.entries(snapshot.pages)) {
+        if (name.toLowerCase() === "memory") continue;
+        if (content && content.trim()) {
+          sections.push(`[Page: ${name}]\n${content.trim().slice(0, 1500)}`);
+        }
       }
     }
+    if (Array.isArray(snapshot.upcomingEvents)) {
+      const evText =
+        snapshot.upcomingEvents.length === 0
+          ? "No upcoming Google Calendar events in the next 48 hours."
+          : snapshot.upcomingEvents
+              .map((e) => `- ${e.start}${e.end ? `-${e.end}` : ""}: ${e.title}${e.location ? ` (${e.location})` : ""}`)
+              .join("\n");
+      sections.push(`[Upcoming Google Calendar Events]\n${evText}`);
+    }
   }
-  if (Array.isArray(snapshot.upcomingEvents)) {
-    const evText =
-      snapshot.upcomingEvents.length === 0
-        ? "No upcoming Google Calendar events in the next 48 hours."
-        : snapshot.upcomingEvents
-            .map((e) => `- ${e.start}${e.end ? `-${e.end}` : ""}: ${e.title}${e.location ? ` (${e.location})` : ""}`)
-            .join("\n");
-    sections.push(`[Upcoming Google Calendar Events]\n${evText}`);
+
+  const memText = formatMemoryText(memory);
+  if (memText) {
+    sections.push(`[Long-Term Memory]\n${memText}`);
   }
   return sections.join("\n\n");
+}
+
+function isPlaceholderMemory(text) {
+  const clean = String(text || "").trim();
+  return !clean || clean.includes("Jarvis automatically saves and compacts key context");
+}
+
+function formatMemoryText(mem) {
+  if (!mem) return "";
+  const parts = [];
+  if (mem.digest && mem.digest.trim()) parts.push(mem.digest.trim());
+  if (Array.isArray(mem.notes) && mem.notes.length > 0) {
+    parts.push("Recent Notes:\n" + mem.notes.map((n) => (n.startsWith("-") ? n : `- ${n}`)).join("\n"));
+  }
+  return parts.join("\n\n").slice(0, 1800);
+}
+
+function renderMemoryDoc(mem) {
+  const body = formatMemoryText(mem);
+  return body ? `Long-Term Memory:\n\n${body}` : "Long-Term Memory:\n(No saved memories yet.)";
+}
+
+async function getMemoryState(env, snapshot) {
+  const empty = { digest: "", notes: [], updatedAt: new Date(0).toISOString(), dirty: false };
+  if (!env.JARVIS_KV) return empty;
+
+  let mem = (await env.JARVIS_KV.get(MEMORY_KV_KEY, "json")) || null;
+  const driveMemText = snapshot?.pages?.Memory || snapshot?.pages?.memory || "";
+  const driveUpdatedAt = snapshot?.pageUpdatedAt?.Memory || snapshot?.pageUpdatedAt?.memory;
+
+  if (!mem) {
+    mem = {
+      digest: isPlaceholderMemory(driveMemText) ? "" : driveMemText.replace(/^Long-Term Memory:\s*/i, "").trim(),
+      notes: [],
+      updatedAt: driveUpdatedAt || new Date().toISOString(),
+      dirty: false,
+    };
+    await env.JARVIS_KV.put(MEMORY_KV_KEY, JSON.stringify(mem));
+    return mem;
+  }
+
+  // If the user manually edited the Memory Doc in Google Drive more recently than KV (and KV isn't dirty)
+  if (!mem.dirty && driveUpdatedAt && !isPlaceholderMemory(driveMemText)) {
+    const driveMs = Date.parse(driveUpdatedAt);
+    const kvMs = Date.parse(mem.updatedAt || 0);
+    if (Number.isFinite(driveMs) && Number.isFinite(kvMs) && driveMs - kvMs > 15000) {
+      mem = {
+        digest: driveMemText.replace(/^Long-Term Memory:\s*/i, "").trim(),
+        notes: [],
+        updatedAt: driveUpdatedAt,
+        dirty: false,
+      };
+      await env.JARVIS_KV.put(MEMORY_KV_KEY, JSON.stringify(mem));
+    }
+  }
+  return mem;
+}
+
+async function saveMemoryState(env, mem, syncDrive = false) {
+  mem.updatedAt = new Date().toISOString();
+  if (env.JARVIS_KV) {
+    await env.JARVIS_KV.put(MEMORY_KV_KEY, JSON.stringify(mem));
+  }
+  if (syncDrive && env.GAS_URL && env.GAS_SECRET) {
+    try {
+      const res = await callGas(
+        env,
+        { action: "update_page", name: "Memory", mode: "replace", content: renderMemoryDoc(mem) },
+        4500
+      );
+      if (res?.ok && env.JARVIS_KV) {
+        mem.dirty = false;
+        mem.updatedAt = new Date().toISOString();
+        await env.JARVIS_KV.put(MEMORY_KV_KEY, JSON.stringify(mem));
+      }
+    } catch {}
+  }
+}
+
+async function compactMemoryWithGemini(apiKey, mem) {
+  const combined = formatMemoryText(mem);
+  if (!combined) return "";
+  for (const model of GEMINI_MODELS) {
+    try {
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+        {
+          method: "POST",
+          signal: AbortSignal.timeout(3500),
+          headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+          body: JSON.stringify({
+            contents: [
+              {
+                role: "user",
+                parts: [
+                  {
+                    text:
+                      "Merge and compact these memory notes into a concise, deduplicated long-term memory digest under 1100 characters. " +
+                      "Group into clean plain-text sections (e.g. Active Projects, Preferences, People, Key Facts) with '- ' bullets. " +
+                      "Drop temporary one-off chatter or already-expired items.\n\n" +
+                      combined,
+                  },
+                ],
+              },
+            ],
+            generationConfig: { temperature: 0.2, maxOutputTokens: 350 },
+          }),
+        }
+      );
+      if (res.ok) {
+        const data = await res.json();
+        const text = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+        if (text) return text;
+      }
+    } catch {}
+  }
+  return null;
+}
+
+function shouldExtractMemory(userQuery) {
+  const q = String(userQuery || "").trim();
+  if (q.length < 16) return false;
+  if (/^(yes|no|yeah|nope|ok|okay|thanks|thank you|stop|cancel|bye|goodbye|sync|refresh)\b/i.test(q)) {
+    return false;
+  }
+  return true;
+}
+
+async function extractDurableFacts(apiKey, userQuery, reply, currentMemText) {
+  for (const model of GEMINI_MODELS) {
+    try {
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+        {
+          method: "POST",
+          signal: AbortSignal.timeout(3500),
+          headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+          body: JSON.stringify({
+            contents: [
+              {
+                role: "user",
+                parts: [
+                  {
+                    text:
+                      "Extract ONLY durable personal context, ongoing projects, preferences, plans, or people mentioned by the user that would help future conversations. " +
+                      "Skip general trivia questions (e.g. 'why is the sky blue') and skip anything already in Existing Memory. " +
+                      "Output 1 or 2 short plain-text bullet lines starting with '- ', or output exactly NONE.\n\n" +
+                      `Existing Memory:\n${currentMemText || "(empty)"}\n\n` +
+                      `User: ${userQuery}\nAssistant: ${reply}`,
+                  },
+                ],
+              },
+            ],
+            generationConfig: { temperature: 0.1, maxOutputTokens: 120 },
+          }),
+        }
+      );
+      if (!res.ok) continue;
+      const data = await res.json();
+      const out = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || "";
+      if (!out || /^NONE$/i.test(out)) return [];
+      return out
+        .split(/\r?\n/)
+        .map((l) => l.replace(/^[-*•]\s*/, "").trim())
+        .filter((l) => l.length > 3 && !/^NONE$/i.test(l))
+        .slice(0, 2);
+    } catch {}
+  }
+  return [];
+}
+
+async function processMemoryInBackground(env, userQuery, reply) {
+  if (!env.GEMINI_API_KEY || !env.JARVIS_KV || !shouldExtractMemory(userQuery)) return;
+  try {
+    const mem = await getMemoryState(env, null);
+    const existingText = formatMemoryText(mem);
+    const newFacts = await extractDurableFacts(env.GEMINI_API_KEY, userQuery, reply, existingText);
+    if (newFacts.length === 0) return;
+
+    const existingLower = existingText.toLowerCase();
+    const added = newFacts.filter((f) => !existingLower.includes(f.toLowerCase()));
+    if (added.length === 0) return;
+
+    mem.notes = [...(mem.notes || []), ...added];
+    mem.dirty = true;
+
+    const totalLen = (mem.digest?.length || 0) + mem.notes.join("\n").length;
+    if (totalLen > MEMORY_COMPACT_CHAR_LIMIT || mem.notes.length >= MEMORY_COMPACT_NOTE_LIMIT) {
+      const compacted = await compactMemoryWithGemini(env.GEMINI_API_KEY, mem);
+      if (compacted) {
+        mem.digest = compacted;
+        mem.notes = [];
+      }
+    }
+
+    await saveMemoryState(env, mem, true);
+  } catch {}
+}
+
+async function flushMemoryOnSessionEnd(env) {
+  if (!env.JARVIS_KV) return;
+  try {
+    const mem = await getMemoryState(env, null);
+    if (!mem.dirty && (!mem.notes || mem.notes.length < 2)) return;
+
+    if (env.GEMINI_API_KEY && Array.isArray(mem.notes) && mem.notes.length >= 2) {
+      const compacted = await compactMemoryWithGemini(env.GEMINI_API_KEY, mem);
+      if (compacted) {
+        mem.digest = compacted;
+        mem.notes = [];
+      }
+    }
+    await saveMemoryState(env, mem, true);
+  } catch {}
 }
 
 async function createAlexaReminder(alexaCtx, args) {
@@ -470,9 +719,50 @@ async function executeToolCall(call, alexaCtx, env, ctx, state, snapshot) {
     }
     case "sync_google_context": {
       const snap = await refreshSnapshot(env);
-      return snap
-        ? { ok: true, availablePages: snap.availablePages, syncedAt: snap.syncedAt }
-        : { ok: false, error: "Could not sync Google Drive and Calendar." };
+      if (snap) {
+        await getMemoryState(env, snap);
+        return { ok: true, availablePages: snap.availablePages, syncedAt: snap.syncedAt };
+      }
+      return { ok: false, error: "Could not sync Google Drive and Calendar." };
+    }
+    case "remember_fact": {
+      const fact = String(args.fact || "").trim();
+      if (!fact) return { ok: false, error: "Nothing specified to remember." };
+      const mem = await getMemoryState(env, snapshot);
+      mem.notes = [...(mem.notes || []), fact];
+      mem.dirty = true;
+      await saveMemoryState(env, mem, false);
+      ctx?.waitUntil(
+        (async () => {
+          const totalLen = (mem.digest?.length || 0) + mem.notes.join("\n").length;
+          if (totalLen > MEMORY_COMPACT_CHAR_LIMIT || mem.notes.length >= MEMORY_COMPACT_NOTE_LIMIT) {
+            const compacted = await compactMemoryWithGemini(env.GEMINI_API_KEY, mem);
+            if (compacted) {
+              mem.digest = compacted;
+              mem.notes = [];
+            }
+          }
+          await saveMemoryState(env, mem, true);
+        })()
+      );
+      return { ok: true, fact };
+    }
+    case "forget_memory": {
+      const topic = String(args.topic || "").trim().toLowerCase();
+      if (!topic) return { ok: false, error: "Specify what topic to forget." };
+      const mem = await getMemoryState(env, snapshot);
+      mem.notes = (mem.notes || []).filter((n) => !n.toLowerCase().includes(topic));
+      if (mem.digest) {
+        mem.digest = mem.digest
+          .split(/\r?\n/)
+          .filter((l) => !l.toLowerCase().includes(topic))
+          .join("\n")
+          .trim();
+      }
+      mem.dirty = true;
+      await saveMemoryState(env, mem, false);
+      ctx?.waitUntil(saveMemoryState(env, mem, true));
+      return { ok: true, topic };
     }
     case "lookup_contact_email": {
       const contactsText = snapshot?.pages?.Contacts || snapshot?.pages?.contacts || "";
@@ -517,52 +807,85 @@ async function executeToolCall(call, alexaCtx, env, ctx, state, snapshot) {
   }
 }
 
-async function callGemini(apiKey, contents, snapshot, signal) {
-  const ctxBlock = formatSnapshotContext(snapshot);
+async function callGemini(apiKey, contents, snapshot, memory, signal) {
+  const ctxBlock = formatSnapshotContext(snapshot, memory);
   const systemPrompt =
     `${BASE_SYSTEM_PROMPT}\n` +
     `Current local date and time: ${getLocalNowString()}.\n` +
     (ctxBlock ? `\n--- USER CONTEXT ---\n${ctxBlock}\n--- END CONTEXT ---` : "");
 
-  const res = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`,
-    {
-      method: "POST",
-      signal,
-      headers: {
-        "Content-Type": "application/json",
-        "x-goog-api-key": apiKey,
-      },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: systemPrompt }] },
-        contents,
-        tools: GEMINI_TOOLS,
-        generationConfig: {
-          temperature: 0.7,
-          maxOutputTokens: 250,
-        },
-      }),
+  const payload = JSON.stringify({
+    systemInstruction: { parts: [{ text: systemPrompt }] },
+    contents,
+    tools: GEMINI_TOOLS,
+    generationConfig: {
+      temperature: 0.7,
+      maxOutputTokens: 250,
+    },
+  });
+
+  let lastErr = null;
+  for (let i = 0; i < GEMINI_MODELS.length; i++) {
+    const model = GEMINI_MODELS[i];
+    const isLast = i === GEMINI_MODELS.length - 1;
+    const perTrySignal = isLast
+      ? signal
+      : AbortSignal.any([signal, AbortSignal.timeout(2400)]);
+
+    try {
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+        {
+          method: "POST",
+          signal: perTrySignal,
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": apiKey,
+          },
+          body: payload,
+        }
+      );
+
+      if (res.ok) {
+        return res.json();
+      }
+      const errText = await res.text();
+      lastErr = new Error(`Gemini HTTP ${res.status}: ${errText.slice(0, 120)}`);
+      // Retry on transient overload / rate-limit errors with fallback model
+      if (!isLast && (res.status === 503 || res.status === 429 || res.status >= 500)) {
+        continue;
+      }
+      throw lastErr;
+    } catch (err) {
+      lastErr = err;
+      if (!isLast && !signal.aborted) {
+        continue;
+      }
+      throw err;
     }
-  );
-
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`Gemini HTTP ${res.status}: ${errText.slice(0, 120)}`);
   }
-
-  return res.json();
+  throw lastErr || new Error("Gemini request failed.");
 }
 
-async function askGeminiWithTools(apiKey, history, alexaCtx, env, ctx, snapshot, pendingEmail = null) {
+async function askGeminiWithTools(
+  apiKey,
+  history,
+  alexaCtx,
+  env,
+  ctx,
+  snapshot,
+  memory,
+  pendingEmail = null
+) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 6500);
   const workingContents = [...history];
-  const state = { pendingEmail };
+  const state = { pendingEmail, skipAutoExtract: false };
   let needsReminderPermission = false;
 
   try {
     for (let step = 0; step < 3; step++) {
-      const data = await callGemini(apiKey, workingContents, snapshot, controller.signal);
+      const data = await callGemini(apiKey, workingContents, snapshot, memory, controller.signal);
       const modelContent = data?.candidates?.[0]?.content;
       const parts = modelContent?.parts || [];
       const calls = parts.filter((p) => p.functionCall);
@@ -667,12 +990,32 @@ async function askGeminiWithTools(apiKey, history, alexaCtx, env, ctx, snapshot,
             reply: `I have prepared an email to ${d.to}, subject ${d.subject}, saying ${d.body}. Should I send it, sir?`,
             needsReminderPermission: false,
             pendingEmail: state.pendingEmail,
+            skipAutoExtract: true,
           };
         }
         return {
           reply: draftCall.result.error,
           needsReminderPermission: false,
           pendingEmail: state.pendingEmail,
+          skipAutoExtract: true,
+        };
+      }
+      const rememberCall = executed.find((x) => x.fc.name === "remember_fact" && x.result.ok);
+      if (rememberCall && executed.length === 1) {
+        return {
+          reply: `Noted, sir. I will remember that.`,
+          needsReminderPermission: false,
+          pendingEmail: state.pendingEmail,
+          skipAutoExtract: true,
+        };
+      }
+      const forgetCall = executed.find((x) => x.fc.name === "forget_memory" && x.result.ok);
+      if (forgetCall && executed.length === 1) {
+        return {
+          reply: `Done, sir. I have removed ${forgetCall.result.topic} from my memory.`,
+          needsReminderPermission: false,
+          pendingEmail: state.pendingEmail,
+          skipAutoExtract: true,
         };
       }
 
@@ -699,7 +1042,7 @@ async function askGeminiWithTools(apiKey, history, alexaCtx, env, ctx, snapshot,
 export default {
   async fetch(request, env, ctx) {
     if (request.method === "GET") {
-      return new Response("Jarvis backend (v2.0) is online.", { status: 200 });
+      return new Response("Jarvis backend (v3.0-dev) is online.", { status: 200 });
     }
     if (request.method !== "POST") {
       return new Response("Method not allowed", { status: 405 });
@@ -721,8 +1064,13 @@ export default {
       const history = Array.isArray(sessionAttributes.history) ? sessionAttributes.history : [];
 
       if (req.type === "LaunchRequest") {
-        // Warm KV cache in the background while Alexa speaks the greeting
-        ctx.waitUntil(getCachedSnapshot(env, ctx));
+        // Warm KV snapshot + memory cache in the background while Alexa speaks the greeting
+        ctx.waitUntil(
+          (async () => {
+            const snap = await getCachedSnapshot(env, ctx);
+            await getMemoryState(env, snap);
+          })()
+        );
         return alexaResponse("At your service, sir. How may I assist you?", {
           keepOpen: true,
           sessionAttributes: { history: [] },
@@ -730,6 +1078,7 @@ export default {
       }
 
       if (req.type === "SessionEndedRequest") {
+        ctx.waitUntil(flushMemoryOnSessionEnd(env));
         return new Response(JSON.stringify({ version: "1.0", response: {} }), {
           headers: { "Content-Type": "application/json" },
         });
@@ -739,19 +1088,20 @@ export default {
         const intentName = req.intent?.name;
 
         if (intentName === "AMAZON.StopIntent" || intentName === "AMAZON.CancelIntent") {
+          ctx.waitUntil(flushMemoryOnSessionEnd(env));
           return alexaResponse("Very good, sir. Standing by.", { keepOpen: false });
         }
 
         if (intentName === "AMAZON.HelpIntent") {
           return alexaResponse(
-            "Ask me about your schedule, tasks, or Drive pages, or tell me to set a reminder, sir.",
+            "Ask me about your schedule, tasks, or Drive pages, tell me to remember something, or set a reminder, sir.",
             { keepOpen: true, sessionAttributes }
           );
         }
 
         if (intentName === "AMAZON.FallbackIntent") {
           return alexaResponse(
-            "Apologies, sir. Try starting with remind me, send, check, add, tell me, what is, or jarvis.",
+            "Apologies, sir. Try starting with remember, remind me, send, check, add, tell me, what is, or jarvis.",
             { keepOpen: true, sessionAttributes }
           );
         }
@@ -791,6 +1141,7 @@ export default {
         }
 
         if (/^(stop|cancel|exit|goodbye|bye|nothing|never ?mind)$/i.test(userQuery)) {
+          ctx.waitUntil(flushMemoryOnSessionEnd(env));
           return alexaResponse("Very good, sir. Standing by.", { keepOpen: false });
         }
 
@@ -807,8 +1158,9 @@ export default {
         };
 
         const snapshot = await getCachedSnapshot(env, ctx);
+        const memory = await getMemoryState(env, snapshot);
         const updatedHistory = [
-          ...history.slice(-8),
+          ...history.slice(-(MAX_SESSION_TURNS - 2)),
           { role: "user", parts: [{ text: userQuery }] },
         ];
 
@@ -821,6 +1173,7 @@ export default {
             env,
             ctx,
             snapshot,
+            memory,
             sessionAttributes.pendingEmail || null
           );
         } catch (err) {
@@ -840,10 +1193,14 @@ export default {
 
         updatedHistory.push({ role: "model", parts: [{ text: result.reply }] });
 
+        if (!result.skipAutoExtract) {
+          ctx.waitUntil(processMemoryInBackground(env, userQuery, result.reply));
+        }
+
         return alexaResponse(result.reply, {
           keepOpen: true,
           sessionAttributes: {
-            history: updatedHistory.slice(-10),
+            history: updatedHistory.slice(-MAX_SESSION_TURNS),
             pendingEmail: result.pendingEmail || null,
           },
         });

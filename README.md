@@ -1,6 +1,6 @@
-# Jarvis for Amazon Echo Dot (v2.0)
+# Jarvis for Amazon Echo Dot (v3.0)
 
-Turn an **Amazon Echo Dot (4th Gen or any Echo device)** into a 24/7 personal **Jarvis** assistant powered by **Google Gemini**, **Cloudflare Workers + KV**, **Google Drive, Calendar & Gmail**, and **Alexa Reminders**—with **zero extra hardware**, **no credit card**, and **no laptop/server needed** after setup.
+Turn an **Amazon Echo Dot (4th Gen or any Echo device)** into a 24/7 personal **Jarvis** assistant powered by **Google Gemini**, **Cloudflare Workers + KV**, **Google Drive, Calendar & Gmail**, **Auto-Compacting Long-Term Memory**, and **Alexa Reminders**—with **zero extra hardware**, **no credit card**, and **no laptop/server needed** after setup.
 
 ---
 
@@ -22,7 +22,8 @@ Cloudflare Worker (src/index.js)
 
 ### Features
 * **24/7 Cloud Uptime:** Runs on Cloudflare's free Workers + KV tier even when your PC is off.
-* **Personal "Pages" in Google Drive:** Reads and updates Google Docs inside your `Jarvis/` Drive folder (`About Me`, `Schedule`, `Tasks`, `Contacts`, plus any custom Docs you add) and searches across your Drive.
+* **Auto-Compacting Long-Term Memory:** Keeps live conversation context small (last 6 turns) for low latency, extracts durable context in the background (`ctx.waitUntil`) into `JARVIS_KV` + a **`Memory`** Google Doc, and automatically compacts/deduplicates notes when memory grows large.
+* **Personal "Pages" in Google Drive:** Reads and updates Google Docs inside your `Jarvis/` Drive folder (`About Me`, `Schedule`, `Tasks`, `Contacts`, `Memory`, plus any custom Docs you add) and searches across your Drive.
 * **Google Calendar Awareness:** Checks upcoming events and creates new calendar events by voice.
 * **Voice-to-Email (Gmail):** Parses spoken email addresses (*"john dot doe at gmail dot com"*) or looks up names from your `Contacts` Doc / recent Gmail, reads back a draft, and sends only after you say **"Yes"**.
 * **Task-to-Reminder Pipeline:** Add a task to your `Tasks` Doc and set a real spoken Echo Dot reminder in one sentence (*"Remind me to submit the report at 7 PM"*).
@@ -56,6 +57,7 @@ Cloudflare Worker (src/index.js)
    * **Personal Context & Pages:** *"Who am I?"*, *"Read my Tasks page"*, *"Search my Drive for internship notes"*
    * **Schedule & Calendar:** *"What's on my schedule today?"*, *"Am I free Friday afternoon?"*, *"Schedule a study block tomorrow at 6 PM"*
    * **Tasks & Reminders:** *"Add 'buy groceries' to my tasks and remind me at 7 PM"*, *"Remind me to stretch in 20 minutes"*, *"Check my reminders"*
+   * **Long-Term Memory:** *"Remember that I prefer Python over Java"*, *"What do you remember about my project?"*, *"Forget about my old exam"* (plus automatic background extraction from normal chat)
    * **Send Emails:** *"Send an email to john dot doe at gmail dot com saying I will be 10 minutes late"* (or *"Email Rahul..."* using your `Contacts` Doc), then say **"Yes"** to confirm or **"No"** to discard
    * **Manual Sync:** *"Sync my Google Drive pages"* (also refreshes automatically in the background every 5 minutes)
 4. Say **"stop"**, **"cancel"**, **"exit"**, or **"goodbye"** to close the session.

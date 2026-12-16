@@ -17,6 +17,7 @@ const DEFAULT_PAGES = {
   "Schedule": "Weekly Routine:\n- Monday:\n- Tuesday:\n- Wednesday:\n- Thursday:\n- Friday:\n- Weekend:",
   "Tasks": "Active Tasks:\n- [ ] Set up Jarvis Google Drive pages",
   "Contacts": "Saved Email Contacts:\n- Example Friend: friend@example.com",
+  "Memory": "Long-Term Memory:\n(Jarvis automatically saves and compacts key context from your conversations here.)",
 };
 
 function jsonOut(obj) {
@@ -25,19 +26,30 @@ function jsonOut(obj) {
   );
 }
 
+function ensureDefaultPages(folder) {
+  const existing = new Set();
+  const files = folder.getFilesByType(MimeType.GOOGLE_DOCS);
+  while (files.hasNext()) {
+    existing.add(files.next().getName().trim().toLowerCase());
+  }
+  Object.keys(DEFAULT_PAGES).forEach((title) => {
+    if (!existing.has(title.toLowerCase())) {
+      const doc = DocumentApp.create(title);
+      doc.getBody().setText(DEFAULT_PAGES[title]);
+      doc.saveAndClose();
+      const file = DriveApp.getFileById(doc.getId());
+      file.moveTo(folder);
+    }
+  });
+}
+
 function getOrCreateJarvisFolder() {
   const folders = DriveApp.getFoldersByName(JARVIS_FOLDER_NAME);
   if (folders.hasNext()) {
     return folders.next();
   }
   const folder = DriveApp.createFolder(JARVIS_FOLDER_NAME);
-  Object.keys(DEFAULT_PAGES).forEach((title) => {
-    const doc = DocumentApp.create(title);
-    doc.getBody().setText(DEFAULT_PAGES[title]);
-    doc.saveAndClose();
-    const file = DriveApp.getFileById(doc.getId());
-    file.moveTo(folder);
-  });
+  ensureDefaultPages(folder);
   return folder;
 }
 
@@ -222,15 +234,18 @@ function sendEmail(to, subject, body) {
 
 function getSnapshot() {
   const folder = getOrCreateJarvisFolder();
+  ensureDefaultPages(folder);
   const pages = {};
+  const pageUpdatedAt = {};
   const files = folder.getFilesByType(MimeType.GOOGLE_DOCS);
   const pageNames = [];
   while (files.hasNext()) {
     const f = files.next();
     const name = f.getName();
     pageNames.push(name);
-    if (["about me", "schedule", "tasks", "contacts"].includes(name.toLowerCase())) {
+    if (["about me", "schedule", "tasks", "contacts", "memory"].includes(name.toLowerCase())) {
       pages[name] = DocumentApp.openById(f.getId()).getBody().getText().slice(0, 2500);
+      pageUpdatedAt[name] = f.getLastUpdated().toISOString();
     }
   }
   const calendar = getCalendarEvents(2);
@@ -239,6 +254,7 @@ function getSnapshot() {
     syncedAt: new Date().toISOString(),
     availablePages: pageNames,
     pages,
+    pageUpdatedAt,
     upcomingEvents: calendar.events,
   };
 }
