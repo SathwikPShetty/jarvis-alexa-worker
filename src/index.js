@@ -1,12 +1,16 @@
 const GEMINI_MODEL = "gemini-flash-lite-latest";
 const DEFAULT_TIMEZONE = "Asia/Kolkata";
+const SNAPSHOT_KV_KEY = "jarvis:snapshot:v1";
+const SNAPSHOT_TTL_MS = 5 * 60 * 1000;
 
 const BASE_SYSTEM_PROMPT =
   "You are JARVIS, Tony Stark's AI assistant. " +
   "Be concise (1 to 3 short sentences), helpful, and slightly witty, addressing the user as Sir. " +
   "Output ONLY plain spoken text—never use markdown, asterisks, bullet points, or emojis. " +
-  "When the user asks to set a reminder or be reminded about a task, call set_alexa_reminder. " +
-  "When the user asks what reminders they have, call list_alexa_reminders.";
+  "You have access to the user's Google Drive 'Jarvis' pages (About Me, Schedule, Tasks, etc.), Google Calendar, and Echo Dot Reminders. " +
+  "When the user adds a task, call update_drive_page on 'Tasks' with mode='append' and content='- [ ] <task>'. " +
+  "If they also specify a time or ask to be reminded, ALSO call set_alexa_reminder in the same turn. " +
+  "When the user asks to sync or refresh their pages or schedule, call sync_google_context.";
 
 const GEMINI_TOOLS = [
   {
@@ -24,11 +28,11 @@ const GEMINI_TOOLS = [
             },
             offset_seconds: {
               type: "INTEGER",
-              description: "Seconds from now to trigger the reminder (for relative times like 'in 10 minutes').",
+              description: "Seconds from now to trigger the reminder (for relative times).",
             },
             scheduled_time: {
               type: "STRING",
-              description: "Local date-time in YYYY-MM-DDTHH:mm:ss format (Asia/Kolkata), e.g. 2026-12-15T19:00:00.",
+              description: "Local date-time in YYYY-MM-DDTHH:mm:ss format (Asia/Kolkata), e.g. 2026-12-16T19:00:00.",
             },
           },
           required: ["reminder_text"],
@@ -36,11 +40,81 @@ const GEMINI_TOOLS = [
       },
       {
         name: "list_alexa_reminders",
-        description: "Fetch the user's upcoming Alexa reminders.",
+        description: "Fetch the user's upcoming active Alexa reminders.",
+        parameters: { type: "OBJECT", properties: {} },
+      },
+      {
+        name: "get_drive_page",
+        description:
+          "Read a Google Doc page inside the user's Google Drive 'Jarvis' folder (e.g. 'About Me', 'Schedule', 'Tasks', or any custom page name).",
         parameters: {
           type: "OBJECT",
-          properties: {},
+          properties: {
+            name: { type: "STRING", description: "Exact or approximate page name." },
+          },
+          required: ["name"],
         },
+      },
+      {
+        name: "update_drive_page",
+        description:
+          "Append or replace content in a Google Doc inside the 'Jarvis' Drive folder (creates the Doc if it does not exist). Use mode='append' for adding tasks or notes.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            name: { type: "STRING", description: "Page name, e.g. 'Tasks', 'About Me', 'Schedule'." },
+            mode: { type: "STRING", description: "'append' (default) or 'replace'." },
+            content: { type: "STRING", description: "Text to append or set." },
+          },
+          required: ["name", "content"],
+        },
+      },
+      {
+        name: "search_drive",
+        description: "Search across the user's Google Drive files by title.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            query: { type: "STRING", description: "Keywords to search in file titles." },
+          },
+          required: ["query"],
+        },
+      },
+      {
+        name: "get_calendar_events",
+        description: "Fetch Google Calendar events for a date range (use when asked about future days beyond tomorrow).",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            days: { type: "INTEGER", description: "Number of days ahead to fetch (1 to 14)." },
+            start_date: { type: "STRING", description: "Optional ISO start date (YYYY-MM-DD)." },
+          },
+        },
+      },
+      {
+        name: "create_calendar_event",
+        description: "Create an event on the user's Google Calendar.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            title: { type: "STRING", description: "Event title." },
+            start_iso: {
+              type: "STRING",
+              description: "Start time in ISO 8601 with +05:30 offset, e.g. 2026-12-16T18:00:00+05:30.",
+            },
+            end_iso: {
+              type: "STRING",
+              description: "Optional end time in ISO 8601 with +05:30 offset (defaults to +1 hour).",
+            },
+            description: { type: "STRING", description: "Optional event notes." },
+          },
+          required: ["title", "start_iso"],
+        },
+      },
+      {
+        name: "sync_google_context",
+        description: "Refresh Jarvis's cached snapshot of Google Drive pages and Google Calendar.",
+        parameters: { type: "OBJECT", properties: {} },
       },
     ],
   },
@@ -107,6 +181,78 @@ function alexaResponse(text, { keepOpen = true, sessionAttributes = {}, permissi
   );
 }
 
+async function callGas(env, payload, timeoutMs = 4500) {
+  if (!env.GAS_URL || !env.GAS_SECRET) {
+    return { ok: false, error: "Google Apps Script secrets (GAS_URL / GAS_SECRET) are not configured." };
+  }
+
+  const res = await fetch(env.GAS_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ...payload, secret: env.GAS_SECRET }),
+    redirect: "follow",
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+
+  if (!res.ok) {
+    return { ok: false, error: `Google Apps Script HTTP ${res.status}` };
+  }
+  return res.json();
+}
+
+async function refreshSnapshot(env) {
+  if (!env.GAS_URL || !env.GAS_SECRET) return null;
+  try {
+    const snap = await callGas(env, { action: "get_snapshot" }, 5500);
+    if (snap && snap.ok && env.JARVIS_KV) {
+      await env.JARVIS_KV.put(SNAPSHOT_KV_KEY, JSON.stringify(snap));
+    }
+    return snap?.ok ? snap : null;
+  } catch {
+    return null;
+  }
+}
+
+async function getCachedSnapshot(env, ctx) {
+  if (!env.JARVIS_KV) return null;
+  const cached = await env.JARVIS_KV.get(SNAPSHOT_KV_KEY, "json");
+  if (!cached) {
+    // First-ever cold boot: fetch synchronously if quick, or populate in background
+    const fresh = await refreshSnapshot(env);
+    return fresh;
+  }
+  const age = Date.now() - Date.parse(cached.syncedAt || 0);
+  if (!Number.isFinite(age) || age > SNAPSHOT_TTL_MS) {
+    ctx?.waitUntil(refreshSnapshot(env));
+  }
+  return cached;
+}
+
+function formatSnapshotContext(snapshot) {
+  if (!snapshot) return "";
+  const sections = [];
+  if (Array.isArray(snapshot.availablePages) && snapshot.availablePages.length > 0) {
+    sections.push(`Available Jarvis Drive pages: ${snapshot.availablePages.join(", ")}`);
+  }
+  if (snapshot.pages) {
+    for (const [name, content] of Object.entries(snapshot.pages)) {
+      if (content && content.trim()) {
+        sections.push(`[Page: ${name}]\n${content.trim().slice(0, 1500)}`);
+      }
+    }
+  }
+  if (Array.isArray(snapshot.upcomingEvents)) {
+    const evText =
+      snapshot.upcomingEvents.length === 0
+        ? "No upcoming Google Calendar events in the next 48 hours."
+        : snapshot.upcomingEvents
+            .map((e) => `- ${e.start}${e.end ? `-${e.end}` : ""}: ${e.title}${e.location ? ` (${e.location})` : ""}`)
+            .join("\n");
+    sections.push(`[Upcoming Google Calendar Events]\n${evText}`);
+  }
+  return sections.join("\n\n");
+}
+
 async function createAlexaReminder(alexaCtx, args) {
   const apiEndpoint = alexaCtx?.apiEndpoint || "https://api.amazonalexa.com";
   const apiAccessToken = alexaCtx?.apiAccessToken;
@@ -150,6 +296,7 @@ async function createAlexaReminder(alexaCtx, args) {
       "Content-Type": "application/json",
     },
     body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(3000),
   });
 
   if (res.status === 401 || res.status === 403) {
@@ -173,6 +320,7 @@ async function listAlexaReminders(alexaCtx) {
 
   const res = await fetch(`${apiEndpoint}/v1/alerts/reminders`, {
     headers: { Authorization: `Bearer ${apiAccessToken}` },
+    signal: AbortSignal.timeout(3000),
   });
 
   if (res.status === 401 || res.status === 403) {
@@ -194,19 +342,62 @@ async function listAlexaReminders(alexaCtx) {
   return { ok: true, count: active.length, reminders: active };
 }
 
-async function executeToolCall(call, alexaCtx) {
+async function executeToolCall(call, alexaCtx, env, ctx) {
   const args = call.args || {};
-  if (call.name === "set_alexa_reminder") {
-    return createAlexaReminder(alexaCtx, args);
+  switch (call.name) {
+    case "set_alexa_reminder":
+      return createAlexaReminder(alexaCtx, args);
+    case "list_alexa_reminders":
+      return listAlexaReminders(alexaCtx);
+    case "get_drive_page":
+      return callGas(env, { action: "get_page", name: args.name });
+    case "update_drive_page": {
+      const res = await callGas(env, {
+        action: "update_page",
+        name: args.name,
+        mode: args.mode || "append",
+        content: args.content,
+      });
+      if (res.ok) ctx?.waitUntil(refreshSnapshot(env));
+      return res;
+    }
+    case "search_drive":
+      return callGas(env, { action: "search_drive", query: args.query });
+    case "get_calendar_events":
+      return callGas(env, {
+        action: "get_calendar_events",
+        days: args.days,
+        startDate: args.start_date,
+      });
+    case "create_calendar_event": {
+      const res = await callGas(env, {
+        action: "create_calendar_event",
+        title: args.title,
+        start: args.start_iso,
+        end: args.end_iso,
+        description: args.description,
+      });
+      if (res.ok) ctx?.waitUntil(refreshSnapshot(env));
+      return res;
+    }
+    case "sync_google_context": {
+      const snap = await refreshSnapshot(env);
+      return snap
+        ? { ok: true, availablePages: snap.availablePages, syncedAt: snap.syncedAt }
+        : { ok: false, error: "Could not sync Google Drive and Calendar." };
+    }
+    default:
+      return { ok: false, error: `Unknown tool: ${call.name}` };
   }
-  if (call.name === "list_alexa_reminders") {
-    return listAlexaReminders(alexaCtx);
-  }
-  return { ok: false, error: `Unknown tool: ${call.name}` };
 }
 
-async function callGemini(apiKey, contents, signal) {
-  const systemPrompt = `${BASE_SYSTEM_PROMPT}\nCurrent local date and time: ${getLocalNowString()}.`;
+async function callGemini(apiKey, contents, snapshot, signal) {
+  const ctxBlock = formatSnapshotContext(snapshot);
+  const systemPrompt =
+    `${BASE_SYSTEM_PROMPT}\n` +
+    `Current local date and time: ${getLocalNowString()}.\n` +
+    (ctxBlock ? `\n--- USER CONTEXT ---\n${ctxBlock}\n--- END CONTEXT ---` : "");
+
   const res = await fetch(
     `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`,
     {
@@ -236,15 +427,15 @@ async function callGemini(apiKey, contents, signal) {
   return res.json();
 }
 
-async function askGeminiWithTools(apiKey, history, alexaCtx) {
+async function askGeminiWithTools(apiKey, history, alexaCtx, env, ctx, snapshot) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 5500);
+  const timer = setTimeout(() => controller.abort(), 5800);
   const workingContents = [...history];
   let needsReminderPermission = false;
 
   try {
     for (let step = 0; step < 3; step++) {
-      const data = await callGemini(apiKey, workingContents, controller.signal);
+      const data = await callGemini(apiKey, workingContents, snapshot, controller.signal);
       const modelContent = data?.candidates?.[0]?.content;
       const parts = modelContent?.parts || [];
       const calls = parts.filter((p) => p.functionCall);
@@ -263,45 +454,17 @@ async function askGeminiWithTools(apiKey, history, alexaCtx) {
 
       workingContents.push(modelContent);
 
-      const responseParts = [];
-      for (const part of calls) {
-        const fc = part.functionCall;
-        const result = await executeToolCall(fc, alexaCtx);
-        if (result.needsPermission) {
-          needsReminderPermission = true;
-        }
+      const executed = await Promise.all(
+        calls.map(async (part) => {
+          const fc = part.functionCall;
+          const result = await executeToolCall(fc, alexaCtx, env, ctx);
+          return { fc, result };
+        })
+      );
 
-        // Fast-path replies for reminder tools to stay well under Alexa's 8-second timeout
-        if (fc.name === "set_alexa_reminder" && result.ok) {
-          return {
-            reply: `Done, sir. I've set a reminder to ${fc.args?.reminder_text || "complete your task"}.`,
-            needsReminderPermission: false,
-          };
-        }
-        if (fc.name === "list_alexa_reminders" && result.ok) {
-          if (result.count === 0) {
-            return {
-              reply: "You have no active reminders right now, sir.",
-              needsReminderPermission: false,
-            };
-          }
-          const items = result.reminders.map((r) => r.text).join(", ");
-          return {
-            reply: `You have ${result.count} active ${result.count === 1 ? "reminder" : "reminders"}, sir: ${items}.`,
-            needsReminderPermission: false,
-          };
-        }
-
-        responseParts.push({
-          functionResponse: {
-            name: fc.name,
-            ...(fc.id ? { id: fc.id } : {}),
-            response: result,
-          },
-        });
+      for (const { result } of executed) {
+        if (result.needsPermission) needsReminderPermission = true;
       }
-
-      workingContents.push({ role: "user", parts: responseParts });
 
       if (needsReminderPermission) {
         return {
@@ -310,6 +473,49 @@ async function askGeminiWithTools(apiKey, history, alexaCtx) {
           needsReminderPermission: true,
         };
       }
+
+      // Fast-path confirmations to stay well under Alexa's 8-second timeout
+      const remCall = executed.find((x) => x.fc.name === "set_alexa_reminder" && x.result.ok);
+      const taskCall = executed.find((x) => x.fc.name === "update_drive_page" && x.result.ok);
+      if (remCall && taskCall) {
+        return {
+          reply: `Done, sir. I've added that to your ${taskCall.fc.args?.name || "Tasks"} page and set a reminder to ${remCall.fc.args?.reminder_text || "do it"}.`,
+          needsReminderPermission: false,
+        };
+      }
+      if (remCall && executed.length === 1) {
+        return {
+          reply: `Done, sir. I've set a reminder to ${remCall.fc.args?.reminder_text || "complete your task"}.`,
+          needsReminderPermission: false,
+        };
+      }
+      const listCall = executed.find((x) => x.fc.name === "list_alexa_reminders" && x.result.ok);
+      if (listCall && executed.length === 1) {
+        if (listCall.result.count === 0) {
+          return { reply: "You have no active reminders right now, sir.", needsReminderPermission: false };
+        }
+        const items = listCall.result.reminders.map((r) => r.text).join(", ");
+        return {
+          reply: `You have ${listCall.result.count} active ${listCall.result.count === 1 ? "reminder" : "reminders"}, sir: ${items}.`,
+          needsReminderPermission: false,
+        };
+      }
+      const syncCall = executed.find((x) => x.fc.name === "sync_google_context" && x.result.ok);
+      if (syncCall && executed.length === 1) {
+        return {
+          reply: "Synced, sir. I now have the latest updates from your Google Drive pages and calendar.",
+          needsReminderPermission: false,
+        };
+      }
+
+      const responseParts = executed.map(({ fc, result }) => ({
+        functionResponse: {
+          name: fc.name,
+          ...(fc.id ? { id: fc.id } : {}),
+          response: result,
+        },
+      }));
+      workingContents.push({ role: "user", parts: responseParts });
     }
 
     return {
@@ -322,9 +528,9 @@ async function askGeminiWithTools(apiKey, history, alexaCtx) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     if (request.method === "GET") {
-      return new Response("Jarvis backend (v2.0-dev) is online.", { status: 200 });
+      return new Response("Jarvis backend (v2.0) is online.", { status: 200 });
     }
     if (request.method !== "POST") {
       return new Response("Method not allowed", { status: 405 });
@@ -334,7 +540,8 @@ export default {
       const body = await request.json();
 
       if (env.ALEXA_SKILL_ID) {
-        const appId = body.session?.application?.applicationId || body.context?.System?.application?.applicationId;
+        const appId =
+          body.session?.application?.applicationId || body.context?.System?.application?.applicationId;
         if (appId !== env.ALEXA_SKILL_ID) {
           return new Response("Forbidden", { status: 403 });
         }
@@ -345,6 +552,8 @@ export default {
       const history = Array.isArray(sessionAttributes.history) ? sessionAttributes.history : [];
 
       if (req.type === "LaunchRequest") {
+        // Warm KV cache in the background while Alexa speaks the greeting
+        ctx.waitUntil(getCachedSnapshot(env, ctx));
         return alexaResponse("At your service, sir. How may I assist you?", {
           keepOpen: true,
           sessionAttributes: { history: [] },
@@ -366,14 +575,14 @@ export default {
 
         if (intentName === "AMAZON.HelpIntent") {
           return alexaResponse(
-            "Ask me anything or tell me to set a reminder, sir—for example, say remind me to study at 7 PM.",
+            "Ask me about your schedule, tasks, or Drive pages, or tell me to set a reminder, sir.",
             { keepOpen: true, sessionAttributes }
           );
         }
 
         if (intentName === "AMAZON.FallbackIntent") {
           return alexaResponse(
-            "Apologies, sir. Try starting with remind me, tell me, explain, what is, or jarvis.",
+            "Apologies, sir. Try starting with remind me, check, add, tell me, what is, or jarvis.",
             { keepOpen: true, sessionAttributes }
           );
         }
@@ -402,6 +611,7 @@ export default {
           locale: req.locale || "en-IN",
         };
 
+        const snapshot = await getCachedSnapshot(env, ctx);
         const updatedHistory = [
           ...history.slice(-8),
           { role: "user", parts: [{ text: userQuery }] },
@@ -409,12 +619,12 @@ export default {
 
         let result;
         try {
-          result = await askGeminiWithTools(env.GEMINI_API_KEY, updatedHistory, alexaCtx);
+          result = await askGeminiWithTools(env.GEMINI_API_KEY, updatedHistory, alexaCtx, env, ctx, snapshot);
         } catch (err) {
           const msg =
             err?.name === "AbortError"
-              ? "Apologies, sir. My connection to Gemini timed out."
-              : `Apologies, sir. Gemini returned an error: ${err?.message || "unknown error"}.`;
+              ? "Apologies, sir. My connection timed out."
+              : `Apologies, sir. I ran into an error: ${err?.message || "unknown error"}.`;
           return alexaResponse(msg, { keepOpen: true, sessionAttributes });
         }
 

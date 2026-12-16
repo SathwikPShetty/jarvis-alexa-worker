@@ -1,3 +1,7 @@
 name = "jarvis"
 main = "src/index.js"
 compatibility_date = "2025-01-01"
+
+[[kv_namespaces]]
+binding = "JARVIS_KV"
+id = "9b0b55f4856146fca63a69d6e733b934"
