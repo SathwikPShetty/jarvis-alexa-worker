@@ -908,7 +908,7 @@ async function fetchGeminiModel(apiKey, model, basePayload, signal) {
   throw new Error(`${model}[${res.status} in ${Date.now() - t0}ms]: ${errText.slice(0, 80)}`);
 }
 
-async function callGemini(apiKey, contents, snapshot, memory, signal, activeReminders = null) {
+async function callGemini(apiKey, contents, snapshot, memory, signal, activeReminders = null, useTools = true) {
   const ctxBlock = formatSnapshotContext(snapshot, memory, activeReminders);
   const systemPrompt =
     `${BASE_SYSTEM_PROMPT}\n` +
@@ -918,7 +918,7 @@ async function callGemini(apiKey, contents, snapshot, memory, signal, activeRemi
   const basePayload = {
     systemInstruction: { parts: [{ text: systemPrompt }] },
     contents,
-    tools: GEMINI_TOOLS,
+    ...(useTools ? { tools: GEMINI_TOOLS } : {}),
     generationConfig: {
       temperature: 0.7,
       maxOutputTokens: 250,
@@ -962,7 +962,8 @@ async function askGeminiWithTools(
   snapshot,
   memory,
   pendingEmail = null,
-  activeReminders = null
+  activeReminders = null,
+  useTools = true
 ) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 6800);
@@ -972,7 +973,7 @@ async function askGeminiWithTools(
 
   try {
     for (let step = 0; step < 3; step++) {
-      const data = await callGemini(apiKey, workingContents, snapshot, memory, controller.signal, activeReminders);
+      const data = await callGemini(apiKey, workingContents, snapshot, memory, controller.signal, activeReminders, useTools);
       const modelContent = data?.candidates?.[0]?.content;
       const parts = modelContent?.parts || [];
       const calls = parts.filter((p) => p.functionCall);
@@ -1300,7 +1301,8 @@ export default {
             snapshot,
             memory,
             sessionAttributes.pendingEmail || null,
-            activeReminders
+            activeReminders,
+            !wantsBriefing
           );
         } catch (err) {
           let msg;
