@@ -1,16 +1,14 @@
 /**
- * Jarvis v2.0 - Google Drive & Calendar Bridge (Google Apps Script Web App)
+ * Jarvis v2.0 - Google Drive, Docs, Calendar & Gmail Bridge (Google Apps Script Web App)
  *
- * Setup:
- * 1. Create a new project at https://script.google.com
+ * Setup / Updating:
+ * 1. Open your project at https://script.google.com
  * 2. Paste this file into Code.gs
- * 3. In Project Settings -> Script Properties, add:
- *      GAS_SECRET = <any long random string you choose>
- * 4. Click Deploy -> New deployment -> Web app:
- *      Execute as: Me
- *      Who has access: Anyone
- * 5. Authorize Drive, Docs, and Calendar access when prompted.
- * 6. Copy the /exec Web App URL and save both GAS_URL and GAS_SECRET in Cloudflare Worker secrets.
+ * 3. Ensure Project Settings -> Script Properties has:
+ *      GAS_SECRET = <your long random secret>
+ * 4. First time: Deploy -> New deployment -> Web app (Execute as: Me, Who has access: Anyone).
+ *    When updating: Deploy -> Manage deployments -> Edit (pencil) -> Version: New version -> Deploy.
+ * 5. Authorize Drive, Docs, Calendar, and Gmail access when prompted.
  */
 
 const JARVIS_FOLDER_NAME = "Jarvis";
@@ -18,6 +16,7 @@ const DEFAULT_PAGES = {
   "About Me": "Name:\nRole / Studies:\nInterests & Goals:\nPreferences for Jarvis:",
   "Schedule": "Weekly Routine:\n- Monday:\n- Tuesday:\n- Wednesday:\n- Thursday:\n- Friday:\n- Weekend:",
   "Tasks": "Active Tasks:\n- [ ] Set up Jarvis Google Drive pages",
+  "Contacts": "Saved Email Contacts:\n- Example Friend: friend@example.com",
 };
 
 function jsonOut(obj) {
@@ -166,6 +165,61 @@ function createCalendarEvent(title, startIso, endIso, description) {
   return { ok: true, id: ev.getId(), title: ev.getTitle() };
 }
 
+function lookupContactEmail(nameQuery) {
+  const q = String(nameQuery || "").trim().toLowerCase();
+  if (!q) return { ok: false, error: "Empty contact name." };
+
+  const matches = [];
+  const folder = getOrCreateJarvisFolder();
+  const contactsFile = findDocInFolder(folder, "Contacts");
+  if (contactsFile) {
+    const lines = DocumentApp.openById(contactsFile.getId()).getBody().getText().split(/\r?\n/);
+    lines.forEach((line) => {
+      if (line.toLowerCase().includes(q)) {
+        const emailMatch = line.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i);
+        if (emailMatch) {
+          matches.push({ source: "Contacts page", line: line.trim(), email: emailMatch[0] });
+        }
+      }
+    });
+  }
+
+  try {
+    const threads = GmailApp.search(q, 0, 5);
+    const seen = new Set(matches.map((m) => m.email.toLowerCase()));
+    threads.forEach((t) => {
+      const msgs = t.getMessages();
+      if (msgs.length > 0) {
+        const headerStr = `${msgs[0].getFrom()} ${msgs[0].getTo()}`;
+        const found = headerStr.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi) || [];
+        found.forEach((addr) => {
+          const lower = addr.toLowerCase();
+          if (!seen.has(lower) && (lower.includes(q.split(/\s+/)[0]) || headerStr.toLowerCase().includes(q))) {
+            seen.add(lower);
+            matches.push({ source: "Recent Gmail", email: addr });
+          }
+        });
+      }
+    });
+  } catch (e) {}
+
+  return { ok: true, count: matches.length, matches: matches.slice(0, 5) };
+}
+
+function sendEmail(to, subject, body) {
+  const recipient = String(to || "").trim();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipient)) {
+    return { ok: false, error: `Invalid email address: "${recipient}"` };
+  }
+  const cleanSubject = String(subject || "Message from Jarvis").trim();
+  const cleanBody = String(body || "").trim();
+  if (!cleanBody) {
+    return { ok: false, error: "Email body cannot be empty." };
+  }
+  GmailApp.sendEmail(recipient, cleanSubject, cleanBody);
+  return { ok: true, to: recipient, subject: cleanSubject };
+}
+
 function getSnapshot() {
   const folder = getOrCreateJarvisFolder();
   const pages = {};
@@ -175,7 +229,7 @@ function getSnapshot() {
     const f = files.next();
     const name = f.getName();
     pageNames.push(name);
-    if (["about me", "schedule", "tasks"].includes(name.toLowerCase())) {
+    if (["about me", "schedule", "tasks", "contacts"].includes(name.toLowerCase())) {
       pages[name] = DocumentApp.openById(f.getId()).getBody().getText().slice(0, 2500);
     }
   }
@@ -213,6 +267,10 @@ function doPost(e) {
         return jsonOut(
           createCalendarEvent(body.title, body.start, body.end, body.description)
         );
+      case "lookup_contact_email":
+        return jsonOut(lookupContactEmail(body.query));
+      case "send_email":
+        return jsonOut(sendEmail(body.to, body.subject, body.body));
       case "get_snapshot":
         return jsonOut(getSnapshot());
       default:

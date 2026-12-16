@@ -7,10 +7,11 @@ const BASE_SYSTEM_PROMPT =
   "You are JARVIS, Tony Stark's AI assistant. " +
   "Be concise (1 to 3 short sentences), helpful, and slightly witty, addressing the user as Sir. " +
   "Output ONLY plain spoken text—never use markdown, asterisks, bullet points, or emojis. " +
-  "You have access to the user's Google Drive 'Jarvis' pages (About Me, Schedule, Tasks, etc.), Google Calendar, and Echo Dot Reminders. " +
+  "You have access to the user's Google Drive 'Jarvis' pages (About Me, Schedule, Tasks, Contacts, etc.), Google Calendar, Gmail, and Echo Dot Reminders. " +
   "When the user adds a task, call update_drive_page on 'Tasks' with mode='append' and content='- [ ] <task>'. " +
   "If they also specify a time or ask to be reminded, ALSO call set_alexa_reminder in the same turn. " +
-  "When the user asks to sync or refresh their pages or schedule, call sync_google_context.";
+  "When the user asks to sync or refresh their pages or schedule, call sync_google_context. " +
+  "To send an email: if given a name instead of an email address, check Contacts or call lookup_contact_email first. NEVER send an email without confirmation—always call prepare_email_draft first, read back the exact recipient address, subject, and message, and ask Sir to confirm. Only call confirm_send_pending_email after explicit confirmation.";
 
 const GEMINI_TOOLS = [
   {
@@ -114,6 +115,38 @@ const GEMINI_TOOLS = [
       {
         name: "sync_google_context",
         description: "Refresh Jarvis's cached snapshot of Google Drive pages and Google Calendar.",
+        parameters: { type: "OBJECT", properties: {} },
+      },
+      {
+        name: "lookup_contact_email",
+        description: "Find a person's email address from the Contacts page or recent Gmail messages.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            query: { type: "STRING", description: "Person's name or partial email." },
+          },
+          required: ["query"],
+        },
+      },
+      {
+        name: "prepare_email_draft",
+        description: "Prepare and stage an email draft for confirmation before sending (does NOT send yet).",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            to: {
+              type: "STRING",
+              description: "Recipient email address or spoken email like 'john dot doe at gmail dot com'.",
+            },
+            subject: { type: "STRING", description: "Short email subject line." },
+            body: { type: "STRING", description: "Full email message text." },
+          },
+          required: ["to", "subject", "body"],
+        },
+      },
+      {
+        name: "confirm_send_pending_email",
+        description: "Send the staged pending email draft ONLY after the user confirms.",
         parameters: { type: "OBJECT", properties: {} },
       },
     ],
@@ -342,7 +375,20 @@ async function listAlexaReminders(alexaCtx) {
   return { ok: true, count: active.length, reminders: active };
 }
 
-async function executeToolCall(call, alexaCtx, env, ctx) {
+function normalizeSpokenEmail(raw) {
+  return String(raw || "")
+    .toLowerCase()
+    .replace(/\s+at\s+/g, "@")
+    .replace(/\s+dot\s+/g, ".")
+    .replace(/\s+underscore\s+/g, "_")
+    .replace(/\s+(dash|hyphen)\s+/g, "-")
+    .replace(/\s*@\s*/g, "@")
+    .replace(/\s*\.\s*/g, ".")
+    .replace(/\s+/g, "")
+    .trim();
+}
+
+async function executeToolCall(call, alexaCtx, env, ctx, state) {
   const args = call.args || {};
   switch (call.name) {
     case "set_alexa_reminder":
@@ -386,6 +432,37 @@ async function executeToolCall(call, alexaCtx, env, ctx) {
         ? { ok: true, availablePages: snap.availablePages, syncedAt: snap.syncedAt }
         : { ok: false, error: "Could not sync Google Drive and Calendar." };
     }
+    case "lookup_contact_email":
+      return callGas(env, { action: "lookup_contact_email", query: args.query });
+    case "prepare_email_draft": {
+      const normalizedTo = normalizeSpokenEmail(args.to);
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedTo)) {
+        return {
+          ok: false,
+          error: `Could not parse a valid email address from "${args.to}". Ask Sir to spell or clarify the email address.`,
+        };
+      }
+      state.pendingEmail = {
+        to: normalizedTo,
+        subject: String(args.subject || "Message from Jarvis").trim(),
+        body: String(args.body || "").trim(),
+      };
+      return {
+        ok: true,
+        draft: state.pendingEmail,
+        instruction: "Read back the exact recipient email, subject, and body summary, and ask Sir to confirm before sending.",
+      };
+    }
+    case "confirm_send_pending_email": {
+      if (!state.pendingEmail) {
+        return { ok: false, error: "No pending email draft is staged right now." };
+      }
+      const res = await callGas(env, { action: "send_email", ...state.pendingEmail }, 5000);
+      if (res.ok) {
+        state.pendingEmail = null;
+      }
+      return res;
+    }
     default:
       return { ok: false, error: `Unknown tool: ${call.name}` };
   }
@@ -427,10 +504,11 @@ async function callGemini(apiKey, contents, snapshot, signal) {
   return res.json();
 }
 
-async function askGeminiWithTools(apiKey, history, alexaCtx, env, ctx, snapshot) {
+async function askGeminiWithTools(apiKey, history, alexaCtx, env, ctx, snapshot, pendingEmail = null) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 5800);
   const workingContents = [...history];
+  const state = { pendingEmail };
   let needsReminderPermission = false;
 
   try {
@@ -449,6 +527,7 @@ async function askGeminiWithTools(apiKey, history, alexaCtx, env, ctx, snapshot)
         return {
           reply: text || "I'm afraid I drew a blank on that one, sir.",
           needsReminderPermission,
+          pendingEmail: state.pendingEmail,
         };
       }
 
@@ -457,7 +536,7 @@ async function askGeminiWithTools(apiKey, history, alexaCtx, env, ctx, snapshot)
       const executed = await Promise.all(
         calls.map(async (part) => {
           const fc = part.functionCall;
-          const result = await executeToolCall(fc, alexaCtx, env, ctx);
+          const result = await executeToolCall(fc, alexaCtx, env, ctx, state);
           return { fc, result };
         })
       );
@@ -471,6 +550,7 @@ async function askGeminiWithTools(apiKey, history, alexaCtx, env, ctx, snapshot)
           reply:
             "Sir, I need Reminders permission first. I have sent a permission card to your Alexa app—please enable Reminders there and try again.",
           needsReminderPermission: true,
+          pendingEmail: state.pendingEmail,
         };
       }
 
@@ -481,23 +561,30 @@ async function askGeminiWithTools(apiKey, history, alexaCtx, env, ctx, snapshot)
         return {
           reply: `Done, sir. I've added that to your ${taskCall.fc.args?.name || "Tasks"} page and set a reminder to ${remCall.fc.args?.reminder_text || "do it"}.`,
           needsReminderPermission: false,
+          pendingEmail: state.pendingEmail,
         };
       }
       if (remCall && executed.length === 1) {
         return {
           reply: `Done, sir. I've set a reminder to ${remCall.fc.args?.reminder_text || "complete your task"}.`,
           needsReminderPermission: false,
+          pendingEmail: state.pendingEmail,
         };
       }
       const listCall = executed.find((x) => x.fc.name === "list_alexa_reminders" && x.result.ok);
       if (listCall && executed.length === 1) {
         if (listCall.result.count === 0) {
-          return { reply: "You have no active reminders right now, sir.", needsReminderPermission: false };
+          return {
+            reply: "You have no active reminders right now, sir.",
+            needsReminderPermission: false,
+            pendingEmail: state.pendingEmail,
+          };
         }
         const items = listCall.result.reminders.map((r) => r.text).join(", ");
         return {
           reply: `You have ${listCall.result.count} active ${listCall.result.count === 1 ? "reminder" : "reminders"}, sir: ${items}.`,
           needsReminderPermission: false,
+          pendingEmail: state.pendingEmail,
         };
       }
       const syncCall = executed.find((x) => x.fc.name === "sync_google_context" && x.result.ok);
@@ -505,6 +592,15 @@ async function askGeminiWithTools(apiKey, history, alexaCtx, env, ctx, snapshot)
         return {
           reply: "Synced, sir. I now have the latest updates from your Google Drive pages and calendar.",
           needsReminderPermission: false,
+          pendingEmail: state.pendingEmail,
+        };
+      }
+      const sendCall = executed.find((x) => x.fc.name === "confirm_send_pending_email" && x.result.ok);
+      if (sendCall && executed.length === 1) {
+        return {
+          reply: `Email sent to ${sendCall.result.to}, sir.`,
+          needsReminderPermission: false,
+          pendingEmail: null,
         };
       }
 
@@ -521,6 +617,7 @@ async function askGeminiWithTools(apiKey, history, alexaCtx, env, ctx, snapshot)
     return {
       reply: "I completed the actions, sir, though I ran out of time to summarize.",
       needsReminderPermission,
+      pendingEmail: state.pendingEmail,
     };
   } finally {
     clearTimeout(timer);
@@ -582,12 +679,38 @@ export default {
 
         if (intentName === "AMAZON.FallbackIntent") {
           return alexaResponse(
-            "Apologies, sir. Try starting with remind me, check, add, tell me, what is, or jarvis.",
+            "Apologies, sir. Try starting with remind me, send, check, add, tell me, what is, or jarvis.",
             { keepOpen: true, sessionAttributes }
           );
         }
 
-        const userQuery = req.intent?.slots?.query?.value?.trim();
+        if (intentName === "AMAZON.YesIntent" && sessionAttributes.pendingEmail) {
+          const sendRes = await callGas(
+            env,
+            { action: "send_email", ...sessionAttributes.pendingEmail },
+            5000
+          );
+          const nextAttrs = {
+            ...sessionAttributes,
+            pendingEmail: sendRes.ok ? null : sessionAttributes.pendingEmail,
+          };
+          const reply = sendRes.ok
+            ? `Email sent to ${sendRes.to}, sir.`
+            : `I couldn't send that email, sir: ${sendRes.error || "unknown error"}.`;
+          return alexaResponse(reply, { keepOpen: true, sessionAttributes: nextAttrs });
+        }
+
+        if (intentName === "AMAZON.NoIntent" && sessionAttributes.pendingEmail) {
+          return alexaResponse("Very well, sir. I've discarded that email draft.", {
+            keepOpen: true,
+            sessionAttributes: { ...sessionAttributes, pendingEmail: null },
+          });
+        }
+
+        let userQuery = req.intent?.slots?.query?.value?.trim();
+        if (!userQuery && intentName === "AMAZON.YesIntent") userQuery = "yes";
+        if (!userQuery && intentName === "AMAZON.NoIntent") userQuery = "no";
+
         if (!userQuery) {
           return alexaResponse("I didn't quite catch that, sir. Could you repeat it?", {
             keepOpen: true,
@@ -619,7 +742,15 @@ export default {
 
         let result;
         try {
-          result = await askGeminiWithTools(env.GEMINI_API_KEY, updatedHistory, alexaCtx, env, ctx, snapshot);
+          result = await askGeminiWithTools(
+            env.GEMINI_API_KEY,
+            updatedHistory,
+            alexaCtx,
+            env,
+            ctx,
+            snapshot,
+            sessionAttributes.pendingEmail || null
+          );
         } catch (err) {
           const msg =
             err?.name === "AbortError"
@@ -639,7 +770,10 @@ export default {
 
         return alexaResponse(result.reply, {
           keepOpen: true,
-          sessionAttributes: { history: updatedHistory.slice(-10) },
+          sessionAttributes: {
+            history: updatedHistory.slice(-10),
+            pendingEmail: result.pendingEmail || null,
+          },
         });
       }
 

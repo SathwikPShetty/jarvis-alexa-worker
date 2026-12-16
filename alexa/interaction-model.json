@@ -20,6 +20,14 @@
           "samples": []
         },
         {
+          "name": "AMAZON.YesIntent",
+          "samples": []
+        },
+        {
+          "name": "AMAZON.NoIntent",
+          "samples": []
+        },
+        {
           "name": "JarvisIntent",
           "slots": [
             {
@@ -32,6 +40,12 @@
             "hey jarvis {query}",
             "remind me {query}",
             "set a reminder {query}",
+            "send {query}",
+            "email {query}",
+            "mail {query}",
+            "compose {query}",
+            "yes {query}",
+            "confirm {query}",
             "check {query}",
             "list {query}",
             "add {query}",
