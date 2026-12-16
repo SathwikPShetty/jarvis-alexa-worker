@@ -243,6 +243,11 @@ function getSnapshot() {
   };
 }
 
+function authorizeGmail() {
+  Logger.log("Remaining daily email quota: " + MailApp.getRemainingDailyQuota());
+  Logger.log("Unread inbox count: " + GmailApp.getInboxUnreadCount());
+}
+
 function doPost(e) {
   try {
     const expectedSecret = PropertiesService.getScriptProperties().getProperty("GAS_SECRET");
