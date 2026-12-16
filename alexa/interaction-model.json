@@ -44,6 +44,8 @@
             "remind me {query}",
             "set a reminder {query}",
             "send {query}",
+            "whatsapp {query}",
+            "text me {query}",
             "email {query}",
             "mail {query}",
             "compose {query}",

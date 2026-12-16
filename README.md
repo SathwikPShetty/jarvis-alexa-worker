@@ -17,6 +17,7 @@ Cloudflare Worker (src/index.js)
   ├──► Cloudflare KV (JARVIS_KV)         # Sub-second cache of About Me, Schedule, Tasks, Calendar
   ├──► Google Gemini (gemini-flash-lite-latest + Function Calling)
   ├──► Alexa Reminders API               # Sets & lists real spoken Echo Dot reminders
+  ├──► CallMeBot WhatsApp API            # Sends tasks, summaries & notes to your WhatsApp
   └──► Google Apps Script (Code.gs)      # Drive pages, Calendar, Gmail send & contact lookup
 ```
 
@@ -26,6 +27,7 @@ Cloudflare Worker (src/index.js)
 * **Personal "Pages" in Google Drive:** Reads and updates Google Docs inside your `Jarvis/` Drive folder (`About Me`, `Schedule`, `Tasks`, `Contacts`, `Memory`, plus any custom Docs you add) and searches across your Drive.
 * **Google Calendar Awareness:** Checks upcoming events and creates new calendar events by voice.
 * **Voice-to-Email (Gmail):** Parses spoken email addresses (*"john dot doe at gmail dot com"*) or looks up names from your `Contacts` Doc / recent Gmail, reads back a draft, and sends only after you say **"Yes"**.
+* **WhatsApp to Yourself (CallMeBot):** Ask Jarvis to *"WhatsApp me my tasks"* or *"Text me a summary of this"* and receive it directly on your phone.
 * **Task-to-Reminder Pipeline:** Add a task to your `Tasks` Doc and set a real spoken Echo Dot reminder in one sentence (*"Remind me to submit the report at 7 PM"*).
 * **British Jarvis Voice & Multi-Turn Memory:** Speaks with Amazon Polly `Brian` (`en-GB`) SSML and remembers up to 10 turns per session.
 
@@ -58,6 +60,7 @@ Cloudflare Worker (src/index.js)
    * **Schedule & Calendar:** *"What's on my schedule today?"*, *"Am I free Friday afternoon?"*, *"Schedule a study block tomorrow at 6 PM"*
    * **Tasks & Reminders:** *"Add 'buy groceries' to my tasks and remind me at 7 PM"*, *"Remind me to stretch in 20 minutes"*, *"Check my reminders"*
    * **Long-Term Memory:** *"Remember that I prefer Python over Java"*, *"What do you remember about my project?"*, *"Forget about my old exam"* (plus automatic background extraction from normal chat)
+   * **WhatsApp to Yourself:** *"WhatsApp me my tasks"*, *"Text me today's schedule and reminders"*
    * **Send Emails:** *"Send an email to john dot doe at gmail dot com saying I will be 10 minutes late"* (or *"Email Rahul..."* using your `Contacts` Doc), then say **"Yes"** to confirm or **"No"** to discard
    * **Manual Sync:** *"Sync my Google Drive pages"* (also refreshes automatically in the background every 5 minutes)
 4. Say **"stop"**, **"cancel"**, **"exit"**, or **"goodbye"** to close the session.
@@ -113,6 +116,9 @@ npx wrangler deploy
 npx wrangler secret put GEMINI_API_KEY
 npx wrangler secret put GAS_URL
 npx wrangler secret put GAS_SECRET
+# Optional WhatsApp (CallMeBot) secrets:
+npx wrangler secret put WHATSAPP_PHONE
+npx wrangler secret put WHATSAPP_APIKEY
 # Optional security lock to your specific Skill ID:
 npx wrangler secret put ALEXA_SKILL_ID
 ```

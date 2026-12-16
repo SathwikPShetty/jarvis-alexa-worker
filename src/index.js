@@ -17,6 +17,7 @@ const BASE_SYSTEM_PROMPT =
   "When the user adds a task, call update_drive_page on 'Tasks' with mode='append' and content='- [ ] <task>'. " +
   "If they also specify a time or ask to be reminded, ALSO call set_alexa_reminder in the same turn. " +
   "When the user asks to sync or refresh their pages or schedule, call sync_google_context. " +
+  "When the user asks to WhatsApp or text themselves tasks, notes, a summary, schedule, or any info, call send_whatsapp_to_self directly (no confirmation needed since it only messages the user's own WhatsApp). " +
   "To send an email: NEVER send without confirmation—call prepare_email_draft directly (passing either the spoken email address OR the person's name from Contacts). Only call confirm_send_pending_email after explicit confirmation.";
 
 const GEMINI_TOOLS = [
@@ -164,6 +165,21 @@ const GEMINI_TOOLS = [
             topic: { type: "STRING", description: "Keyword or topic to forget." },
           },
           required: ["topic"],
+        },
+      },
+      {
+        name: "send_whatsapp_to_self",
+        description:
+          "Send a WhatsApp message to the user's own phone via CallMeBot. Use for sending tasks, schedule, reminders, notes, or conversation summaries to the user on WhatsApp.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            message: {
+              type: "STRING",
+              description: "Formatted text message to deliver on WhatsApp.",
+            },
+          },
+          required: ["message"],
         },
       },
     ],
@@ -764,6 +780,31 @@ async function executeToolCall(call, alexaCtx, env, ctx, state, snapshot) {
       ctx?.waitUntil(saveMemoryState(env, mem, true));
       return { ok: true, topic };
     }
+    case "send_whatsapp_to_self": {
+      const text = String(args.message || "").trim();
+      if (!text) return { ok: false, error: "Message text cannot be empty." };
+      if (!env.WHATSAPP_PHONE || !env.WHATSAPP_APIKEY) {
+        return {
+          ok: false,
+          error: "WhatsApp is not configured yet. Add WHATSAPP_PHONE and WHATSAPP_APIKEY in Cloudflare secrets.",
+        };
+      }
+      const phone = String(env.WHATSAPP_PHONE).trim();
+      const url =
+        `https://api.callmebot.com/whatsapp.php?phone=${encodeURIComponent(phone)}` +
+        `&text=${encodeURIComponent(text)}` +
+        `&apikey=${encodeURIComponent(String(env.WHATSAPP_APIKEY).trim())}`;
+      try {
+        const res = await fetch(url, { signal: AbortSignal.timeout(4000) });
+        if (!res.ok) {
+          const body = await res.text();
+          return { ok: false, error: `CallMeBot HTTP ${res.status}: ${body.slice(0, 100)}` };
+        }
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: `WhatsApp request failed: ${err?.message || err}` };
+      }
+    }
     case "lookup_contact_email": {
       const contactsText = snapshot?.pages?.Contacts || snapshot?.pages?.contacts || "";
       const localMatches = findEmailInContactsText(contactsText, args.query);
@@ -1030,6 +1071,23 @@ async function askGeminiWithTools(
       if (forgetCall && executed.length === 1) {
         return {
           reply: `Done, sir. I have removed ${forgetCall.result.topic} from my memory.`,
+          needsReminderPermission: false,
+          pendingEmail: state.pendingEmail,
+          skipAutoExtract: true,
+        };
+      }
+      const waCall = executed.find((x) => x.fc.name === "send_whatsapp_to_self");
+      if (waCall && executed.length === 1) {
+        if (waCall.result.ok) {
+          return {
+            reply: "Sent to your WhatsApp, sir.",
+            needsReminderPermission: false,
+            pendingEmail: state.pendingEmail,
+            skipAutoExtract: true,
+          };
+        }
+        return {
+          reply: waCall.result.error || "I couldn't send that WhatsApp message, sir.",
           needsReminderPermission: false,
           pendingEmail: state.pendingEmail,
           skipAutoExtract: true,
