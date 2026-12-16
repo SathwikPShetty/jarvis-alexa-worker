@@ -11,7 +11,7 @@ const BASE_SYSTEM_PROMPT =
   "When the user adds a task, call update_drive_page on 'Tasks' with mode='append' and content='- [ ] <task>'. " +
   "If they also specify a time or ask to be reminded, ALSO call set_alexa_reminder in the same turn. " +
   "When the user asks to sync or refresh their pages or schedule, call sync_google_context. " +
-  "To send an email: if given a name instead of an email address, check Contacts or call lookup_contact_email first. NEVER send an email without confirmation—always call prepare_email_draft first, read back the exact recipient address, subject, and message, and ask Sir to confirm. Only call confirm_send_pending_email after explicit confirmation.";
+  "To send an email: NEVER send without confirmation—call prepare_email_draft directly (passing either the spoken email address OR the person's name from Contacts). Only call confirm_send_pending_email after explicit confirmation.";
 
 const GEMINI_TOOLS = [
   {
@@ -116,17 +116,6 @@ const GEMINI_TOOLS = [
         name: "sync_google_context",
         description: "Refresh Jarvis's cached snapshot of Google Drive pages and Google Calendar.",
         parameters: { type: "OBJECT", properties: {} },
-      },
-      {
-        name: "lookup_contact_email",
-        description: "Find a person's email address from the Contacts page or recent Gmail messages.",
-        parameters: {
-          type: "OBJECT",
-          properties: {
-            query: { type: "STRING", description: "Person's name or partial email." },
-          },
-          required: ["query"],
-        },
       },
       {
         name: "prepare_email_draft",
@@ -388,7 +377,60 @@ function normalizeSpokenEmail(raw) {
     .trim();
 }
 
-async function executeToolCall(call, alexaCtx, env, ctx, state) {
+function findEmailInContactsText(contactsText, nameQuery) {
+  if (!contactsText || !nameQuery) return [];
+  const q = String(nameQuery).trim().toLowerCase();
+  const matches = [];
+  for (const line of String(contactsText).split(/\r?\n/)) {
+    if (line.toLowerCase().includes(q)) {
+      const m = line.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i);
+      if (m) matches.push({ source: "Contacts page", line: line.trim(), email: m[0] });
+    }
+  }
+  return matches;
+}
+
+async function resolveEmailRecipient(rawTo, env, snapshot) {
+  const normalized = normalizeSpokenEmail(rawTo);
+  if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalized)) {
+    return { ok: true, email: normalized };
+  }
+
+  // 1. Fast 0ms check in cached Contacts page
+  const contactsText = snapshot?.pages?.Contacts || snapshot?.pages?.contacts || "";
+  const localMatches = findEmailInContactsText(contactsText, rawTo);
+  if (localMatches.length === 1) {
+    return { ok: true, email: localMatches[0].email };
+  }
+  if (localMatches.length > 1) {
+    return { ok: false, error: `Multiple contacts match "${rawTo}": ${localMatches.map((m) => m.email).join(", ")}. Ask Sir which one.` };
+  }
+
+  // 2. Fallback: query Google Apps Script with a tight 2200ms cap so we never exceed Alexa's 8s limit
+  try {
+    const gasRes = await callGas(env, { action: "lookup_contact_email", query: rawTo }, 2200);
+    if (gasRes.ok && gasRes.matches?.length === 1) {
+      return { ok: true, email: gasRes.matches[0].email };
+    }
+    if (gasRes.ok && gasRes.matches?.length > 1) {
+      return {
+        ok: false,
+        error: `I found multiple emails for ${rawTo}: ${gasRes.matches.map((m) => m.email).join(" or ")}. Which one should I use, sir?`,
+      };
+    }
+  } catch {
+    return {
+      ok: false,
+      error: `I couldn't look up ${rawTo} quickly enough, sir. Please say their email address or add them to your Contacts page.`,
+    };
+  }
+  return {
+    ok: false,
+    error: `I couldn't find an email address for ${rawTo} in your Contacts or recent Gmail, sir. Please say their full email address or add them to your Contacts Doc.`,
+  };
+}
+
+async function executeToolCall(call, alexaCtx, env, ctx, state, snapshot) {
   const args = call.args || {};
   switch (call.name) {
     case "set_alexa_reminder":
@@ -432,18 +474,25 @@ async function executeToolCall(call, alexaCtx, env, ctx, state) {
         ? { ok: true, availablePages: snap.availablePages, syncedAt: snap.syncedAt }
         : { ok: false, error: "Could not sync Google Drive and Calendar." };
     }
-    case "lookup_contact_email":
-      return callGas(env, { action: "lookup_contact_email", query: args.query });
+    case "lookup_contact_email": {
+      const contactsText = snapshot?.pages?.Contacts || snapshot?.pages?.contacts || "";
+      const localMatches = findEmailInContactsText(contactsText, args.query);
+      if (localMatches.length > 0) {
+        return { ok: true, count: localMatches.length, matches: localMatches };
+      }
+      try {
+        return await callGas(env, { action: "lookup_contact_email", query: args.query }, 2200);
+      } catch {
+        return { ok: false, error: "Contact lookup timed out." };
+      }
+    }
     case "prepare_email_draft": {
-      const normalizedTo = normalizeSpokenEmail(args.to);
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedTo)) {
-        return {
-          ok: false,
-          error: `Could not parse a valid email address from "${args.to}". Ask Sir to spell or clarify the email address.`,
-        };
+      const resolved = await resolveEmailRecipient(args.to, env, snapshot);
+      if (!resolved.ok) {
+        return resolved;
       }
       state.pendingEmail = {
-        to: normalizedTo,
+        to: resolved.email,
         subject: String(args.subject || "Message from Jarvis").trim(),
         body: String(args.body || "").trim(),
       };
@@ -457,7 +506,7 @@ async function executeToolCall(call, alexaCtx, env, ctx, state) {
       if (!state.pendingEmail) {
         return { ok: false, error: "No pending email draft is staged right now." };
       }
-      const res = await callGas(env, { action: "send_email", ...state.pendingEmail }, 5000);
+      const res = await callGas(env, { action: "send_email", ...state.pendingEmail }, 4500);
       if (res.ok) {
         state.pendingEmail = null;
       }
@@ -506,7 +555,7 @@ async function callGemini(apiKey, contents, snapshot, signal) {
 
 async function askGeminiWithTools(apiKey, history, alexaCtx, env, ctx, snapshot, pendingEmail = null) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 5800);
+  const timer = setTimeout(() => controller.abort(), 6500);
   const workingContents = [...history];
   const state = { pendingEmail };
   let needsReminderPermission = false;
@@ -536,7 +585,7 @@ async function askGeminiWithTools(apiKey, history, alexaCtx, env, ctx, snapshot,
       const executed = await Promise.all(
         calls.map(async (part) => {
           const fc = part.functionCall;
-          const result = await executeToolCall(fc, alexaCtx, env, ctx, state);
+          const result = await executeToolCall(fc, alexaCtx, env, ctx, state, snapshot);
           return { fc, result };
         })
       );
@@ -601,6 +650,22 @@ async function askGeminiWithTools(apiKey, history, alexaCtx, env, ctx, snapshot,
           reply: `Email sent to ${sendCall.result.to}, sir.`,
           needsReminderPermission: false,
           pendingEmail: null,
+        };
+      }
+      const draftCall = executed.find((x) => x.fc.name === "prepare_email_draft");
+      if (draftCall && executed.length === 1) {
+        if (draftCall.result.ok) {
+          const d = draftCall.result.draft;
+          return {
+            reply: `I have prepared an email to ${d.to}, subject ${d.subject}, saying ${d.body}. Should I send it, sir?`,
+            needsReminderPermission: false,
+            pendingEmail: state.pendingEmail,
+          };
+        }
+        return {
+          reply: draftCall.result.error,
+          needsReminderPermission: false,
+          pendingEmail: state.pendingEmail,
         };
       }
 
