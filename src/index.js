@@ -644,12 +644,19 @@ async function askGeminiWithTools(apiKey, history, alexaCtx, env, ctx, snapshot,
           pendingEmail: state.pendingEmail,
         };
       }
-      const sendCall = executed.find((x) => x.fc.name === "confirm_send_pending_email" && x.result.ok);
+      const sendCall = executed.find((x) => x.fc.name === "confirm_send_pending_email");
       if (sendCall && executed.length === 1) {
+        if (sendCall.result.ok) {
+          return {
+            reply: `Email sent to ${sendCall.result.to}, sir.`,
+            needsReminderPermission: false,
+            pendingEmail: null,
+          };
+        }
         return {
-          reply: `Email sent to ${sendCall.result.to}, sir.`,
+          reply: `I couldn't send that email, sir: ${sendCall.result.error || "unknown error"}.`,
           needsReminderPermission: false,
-          pendingEmail: null,
+          pendingEmail: state.pendingEmail,
         };
       }
       const draftCall = executed.find((x) => x.fc.name === "prepare_email_draft");
