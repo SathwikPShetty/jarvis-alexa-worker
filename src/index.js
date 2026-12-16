@@ -1,4 +1,4 @@
-const GEMINI_MODELS = ["gemini-flash-lite-latest", "gemini-2.5-flash-lite", "gemini-flash-latest"];
+const GEMINI_MODELS = ["gemini-flash-lite-latest", "gemini-3.1-flash-lite", "gemini-flash-latest"];
 const DEFAULT_TIMEZONE = "Asia/Kolkata";
 const SNAPSHOT_KV_KEY = "jarvis:snapshot:v1";
 const MEMORY_KV_KEY = "jarvis:memory:v1";
@@ -429,54 +429,54 @@ async function compactMemoryWithGemini(apiKey, mem) {
 
 function shouldExtractMemory(userQuery) {
   const q = String(userQuery || "").trim();
-  if (q.length < 16) return false;
-  if (/^(yes|no|yeah|nope|ok|okay|thanks|thank you|stop|cancel|bye|goodbye|sync|refresh)\b/i.test(q)) {
+  if (q.length < 24) return false;
+  if (/^(yes|no|yeah|nope|ok|okay|thanks|thank you|stop|cancel|bye|goodbye|sync|refresh|tell me a joke|say hello)\b/i.test(q)) {
     return false;
   }
   return true;
 }
 
 async function extractDurableFacts(apiKey, userQuery, reply, currentMemText) {
-  for (const model of GEMINI_MODELS) {
-    try {
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
-        {
-          method: "POST",
-          signal: AbortSignal.timeout(3500),
-          headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
-          body: JSON.stringify({
-            contents: [
-              {
-                role: "user",
-                parts: [
-                  {
-                    text:
-                      "Extract ONLY durable personal context, ongoing projects, preferences, plans, or people mentioned by the user that would help future conversations. " +
-                      "Skip general trivia questions (e.g. 'why is the sky blue') and skip anything already in Existing Memory. " +
-                      "Output 1 or 2 short plain-text bullet lines starting with '- ', or output exactly NONE.\n\n" +
-                      `Existing Memory:\n${currentMemText || "(empty)"}\n\n` +
-                      `User: ${userQuery}\nAssistant: ${reply}`,
-                  },
-                ],
-              },
-            ],
-            generationConfig: { temperature: 0.1, maxOutputTokens: 120 },
-          }),
-        }
-      );
-      if (!res.ok) continue;
-      const data = await res.json();
-      const out = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || "";
-      if (!out || /^NONE$/i.test(out)) return [];
-      return out
-        .split(/\r?\n/)
-        .map((l) => l.replace(/^[-*•]\s*/, "").trim())
-        .filter((l) => l.length > 3 && !/^NONE$/i.test(l))
-        .slice(0, 2);
-    } catch {}
+  // Single lightweight call on primary model only so background memory never eats fallback quota
+  try {
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODELS[0]}:generateContent`,
+      {
+        method: "POST",
+        signal: AbortSignal.timeout(3500),
+        headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+        body: JSON.stringify({
+          contents: [
+            {
+              role: "user",
+              parts: [
+                {
+                  text:
+                    "Extract ONLY durable personal context, ongoing projects, preferences, plans, or people mentioned by the user that would help future conversations. " +
+                    "Skip general trivia/jokes and skip anything already in Existing Memory. " +
+                    "Output 1 or 2 short plain-text bullet lines starting with '- ', or output exactly NONE.\n\n" +
+                    `Existing Memory:\n${currentMemText || "(empty)"}\n\n` +
+                    `User: ${userQuery}\nAssistant: ${reply}`,
+                },
+              ],
+            },
+          ],
+          generationConfig: { temperature: 0.1, maxOutputTokens: 120 },
+        }),
+      }
+    );
+    if (!res.ok) return [];
+    const data = await res.json();
+    const out = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || "";
+    if (!out || /^NONE$/i.test(out)) return [];
+    return out
+      .split(/\r?\n/)
+      .map((l) => l.replace(/^[-*•]\s*/, "").trim())
+      .filter((l) => l.length > 3 && !/^NONE$/i.test(l))
+      .slice(0, 2);
+  } catch {
+    return [];
   }
-  return [];
 }
 
 async function processMemoryInBackground(env, userQuery, reply) {
@@ -807,6 +807,38 @@ async function executeToolCall(call, alexaCtx, env, ctx, state, snapshot) {
   }
 }
 
+async function fetchGeminiModel(apiKey, model, basePayload, signal) {
+  const reqBody =
+    model === "gemini-flash-latest"
+      ? {
+          ...basePayload,
+          generationConfig: {
+            ...basePayload.generationConfig,
+            thinkingConfig: { thinkingBudget: 0 },
+          },
+        }
+      : basePayload;
+
+  const t0 = Date.now();
+  const res = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+    {
+      method: "POST",
+      signal,
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": apiKey,
+      },
+      body: JSON.stringify(reqBody),
+    }
+  );
+  if (res.ok) {
+    return res.json();
+  }
+  const errText = await res.text();
+  throw new Error(`${model}[${res.status} in ${Date.now() - t0}ms]: ${errText.slice(0, 80)}`);
+}
+
 async function callGemini(apiKey, contents, snapshot, memory, signal) {
   const ctxBlock = formatSnapshotContext(snapshot, memory);
   const systemPrompt =
@@ -824,58 +856,32 @@ async function callGemini(apiKey, contents, snapshot, memory, signal) {
     },
   };
 
-  let lastErr = null;
+  // Sequential failover: only call a backup model if primary errors or exceeds 4.2s,
+  // preserving free-tier RPM/quota instead of firing parallel speculative requests.
+  let lastStatus = 0;
   for (let i = 0; i < GEMINI_MODELS.length; i++) {
     const model = GEMINI_MODELS[i];
     const isLast = i === GEMINI_MODELS.length - 1;
     const perTrySignal = isLast
       ? signal
-      : AbortSignal.any([signal, AbortSignal.timeout(5200)]);
-
-    const reqBody =
-      model === "gemini-flash-latest"
-        ? {
-            ...basePayload,
-            generationConfig: {
-              ...basePayload.generationConfig,
-              thinkingConfig: { thinkingBudget: 0 },
-            },
-          }
-        : basePayload;
+      : AbortSignal.any([signal, AbortSignal.timeout(4200)]);
 
     try {
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
-        {
-          method: "POST",
-          signal: perTrySignal,
-          headers: {
-            "Content-Type": "application/json",
-            "x-goog-api-key": apiKey,
-          },
-          body: JSON.stringify(reqBody),
-        }
-      );
-
-      if (res.ok) {
-        return res.json();
-      }
-      const errText = await res.text();
-      lastErr = new Error(`${model} HTTP ${res.status}: ${errText.slice(0, 120)}`);
-      // Retry on transient overload / rate-limit / unsupported model errors with fallback
-      if (!isLast && (res.status === 503 || res.status === 429 || res.status === 404 || res.status === 400 || res.status >= 500)) {
-        continue;
-      }
-      throw lastErr;
+      return await fetchGeminiModel(apiKey, model, basePayload, perTrySignal);
     } catch (err) {
-      lastErr = new Error(`${model}: ${err?.name === "TimeoutError" ? "timed out" : err?.message || err}`);
+      const m = String(err?.message || "");
+      const statusMatch = m.match(/\[(\d{3})\s+in/);
+      if (statusMatch) lastStatus = Number(statusMatch[1]);
       if (!isLast && !signal.aborted) {
         continue;
       }
-      throw lastErr;
+      if (lastStatus === 429 || lastStatus === 503) {
+        throw new Error("OVERLOADED");
+      }
+      throw err;
     }
   }
-  throw lastErr || new Error("Gemini request failed.");
+  throw new Error("Gemini request failed.");
 }
 
 async function askGeminiWithTools(
@@ -1188,10 +1194,14 @@ export default {
             sessionAttributes.pendingEmail || null
           );
         } catch (err) {
-          const msg =
-            err?.name === "AbortError"
-              ? "Apologies, sir. My connection timed out."
-              : `Apologies, sir. I ran into an error: ${err?.message || "unknown error"}.`;
+          let msg;
+          if (err?.message === "OVERLOADED") {
+            msg = "Apologies, sir. Google's AI service is temporarily busy—please try again in a few seconds.";
+          } else if (err?.name === "AbortError") {
+            msg = "Apologies, sir. My connection timed out.";
+          } else {
+            msg = "Apologies, sir. I ran into a temporary issue reaching Gemini.";
+          }
           return alexaResponse(msg, { keepOpen: true, sessionAttributes });
         }
 
