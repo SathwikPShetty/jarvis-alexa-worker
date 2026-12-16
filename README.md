@@ -28,7 +28,8 @@ Cloudflare Worker (src/index.js)
 * **Google Calendar Awareness:** Checks upcoming events and creates new calendar events by voice.
 * **Voice-to-Email (Gmail):** Parses spoken email addresses (*"john dot doe at gmail dot com"*) or looks up names from your `Contacts` Doc / recent Gmail, reads back a draft, and sends only after you say **"Yes"**.
 * **WhatsApp to Yourself (CallMeBot):** Ask Jarvis to *"WhatsApp me my tasks"* or *"Text me a summary of this"* and receive it directly on your phone.
-* **Task-to-Reminder Pipeline:** Add a task to your `Tasks` Doc and set a real spoken Echo Dot reminder in one sentence (*"Remind me to submit the report at 7 PM"*).
+* **Task-to-Reminder Pipeline & Check-Off:** Add a task to your `Tasks` Doc and set a real spoken Echo Dot reminder in one sentence (*"Remind me to submit the report at 7 PM"*), or check tasks off by voice (*"Mark buy groceries as done"*).
+* **Daily Briefing:** Ask *"Give me my daily briefing"* for a concise summary combining Calendar events, open `Tasks`, active Echo reminders, and `Memory` focus.
 * **British Jarvis Voice & Multi-Turn Memory:** Speaks with Amazon Polly `Brian` (`en-GB`) SSML and remembers up to 10 turns per session.
 
 ---
@@ -58,7 +59,8 @@ Cloudflare Worker (src/index.js)
 3. While the **blue light ring** is glowing (~16s with reprompt), speak without repeating `"Alexa"`:
    * **Personal Context & Pages:** *"Who am I?"*, *"Read my Tasks page"*, *"Search my Drive for internship notes"*
    * **Schedule & Calendar:** *"What's on my schedule today?"*, *"Am I free Friday afternoon?"*, *"Schedule a study block tomorrow at 6 PM"*
-   * **Tasks & Reminders:** *"Add 'buy groceries' to my tasks and remind me at 7 PM"*, *"Remind me to stretch in 20 minutes"*, *"Check my reminders"*
+   * **Daily Briefing:** *"Give me my daily briefing"* or *"What does my day look like?"*
+   * **Tasks & Reminders:** *"Add 'buy groceries' to my tasks and remind me at 7 PM"*, *"Mark buy groceries as done"*, *"Remind me to stretch in 20 minutes"*, *"Check my reminders"*
    * **Long-Term Memory:** *"Remember that I prefer Python over Java"*, *"What do you remember about my project?"*, *"Forget about my old exam"* (plus automatic background extraction from normal chat)
    * **WhatsApp to Yourself:** *"WhatsApp me my tasks"*, *"Text me today's schedule and reminders"*
    * **Send Emails:** *"Send an email to john dot doe at gmail dot com saying I will be 10 minutes late"* (or *"Email Rahul..."* using your `Contacts` Doc), then say **"Yes"** to confirm or **"No"** to discard

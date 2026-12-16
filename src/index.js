@@ -15,7 +15,9 @@ const BASE_SYSTEM_PROMPT =
   "When the user explicitly asks you to remember or note a fact/preference, call remember_fact. " +
   "When they ask you to forget something from memory, call forget_memory. " +
   "When the user adds a task, call update_drive_page on 'Tasks' with mode='append' and content='- [ ] <task>'. " +
+  "When the user says they completed/finished a task or asks to mark/check off a task as done, call complete_task. " +
   "If they also specify a time or ask to be reminded, ALSO call set_alexa_reminder in the same turn. " +
+  "When asked for a daily/morning briefing or status report, give a crisp 3-sentence briefing covering today's date, upcoming Calendar/Schedule, open Tasks (skip completed [x] items), Active Echo Reminders (if shown), and current Memory focus. " +
   "When the user asks to sync or refresh their pages or schedule, call sync_google_context. " +
   "When the user asks to WhatsApp or text themselves tasks, notes, a summary, schedule, or any info, call send_whatsapp_to_self directly (no confirmation needed since it only messages the user's own WhatsApp). " +
   "To send an email: NEVER send without confirmation—call prepare_email_draft directly (passing either the spoken email address OR the person's name from Contacts). Only call confirm_send_pending_email after explicit confirmation.";
@@ -75,6 +77,17 @@ const GEMINI_TOOLS = [
             content: { type: "STRING", description: "Text to append or set." },
           },
           required: ["name", "content"],
+        },
+      },
+      {
+        name: "complete_task",
+        description: "Mark an open task on the user's Tasks page as done (- [x]).",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            task_query: { type: "STRING", description: "Task name or keywords to mark completed." },
+          },
+          required: ["task_query"],
         },
       },
       {
@@ -294,7 +307,7 @@ async function getCachedSnapshot(env, ctx) {
   return cached;
 }
 
-function formatSnapshotContext(snapshot, memory) {
+function formatSnapshotContext(snapshot, memory, activeReminders = null) {
   const sections = [];
   if (snapshot) {
     if (Array.isArray(snapshot.availablePages) && snapshot.availablePages.length > 0) {
@@ -317,6 +330,16 @@ function formatSnapshotContext(snapshot, memory) {
               .join("\n");
       sections.push(`[Upcoming Google Calendar Events]\n${evText}`);
     }
+  }
+
+  if (activeReminders && activeReminders.ok) {
+    const remText =
+      activeReminders.count === 0
+        ? "No active Echo reminders."
+        : activeReminders.reminders
+            .map((r) => `- ${r.text}${r.scheduledTime ? ` (${r.scheduledTime})` : ""}`)
+            .join("\n");
+    sections.push(`[Active Echo Reminders]\n${remText}`);
   }
 
   const memText = formatMemoryText(memory);
@@ -714,6 +737,11 @@ async function executeToolCall(call, alexaCtx, env, ctx, state, snapshot) {
       if (res.ok) ctx?.waitUntil(refreshSnapshot(env));
       return res;
     }
+    case "complete_task": {
+      const res = await callGas(env, { action: "complete_task", query: args.task_query }, 3500);
+      if (res.ok) ctx?.waitUntil(refreshSnapshot(env));
+      return res;
+    }
     case "search_drive":
       return callGas(env, { action: "search_drive", query: args.query });
     case "get_calendar_events":
@@ -880,8 +908,8 @@ async function fetchGeminiModel(apiKey, model, basePayload, signal) {
   throw new Error(`${model}[${res.status} in ${Date.now() - t0}ms]: ${errText.slice(0, 80)}`);
 }
 
-async function callGemini(apiKey, contents, snapshot, memory, signal) {
-  const ctxBlock = formatSnapshotContext(snapshot, memory);
+async function callGemini(apiKey, contents, snapshot, memory, signal, activeReminders = null) {
+  const ctxBlock = formatSnapshotContext(snapshot, memory, activeReminders);
   const systemPrompt =
     `${BASE_SYSTEM_PROMPT}\n` +
     `Current local date and time: ${getLocalNowString()}.\n` +
@@ -933,7 +961,8 @@ async function askGeminiWithTools(
   ctx,
   snapshot,
   memory,
-  pendingEmail = null
+  pendingEmail = null,
+  activeReminders = null
 ) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 6800);
@@ -943,7 +972,7 @@ async function askGeminiWithTools(
 
   try {
     for (let step = 0; step < 3; step++) {
-      const data = await callGemini(apiKey, workingContents, snapshot, memory, controller.signal);
+      const data = await callGemini(apiKey, workingContents, snapshot, memory, controller.signal, activeReminders);
       const modelContent = data?.candidates?.[0]?.content;
       const parts = modelContent?.parts || [];
       const calls = parts.filter((p) => p.functionCall);
@@ -1093,6 +1122,23 @@ async function askGeminiWithTools(
           skipAutoExtract: true,
         };
       }
+      const completeCall = executed.find((x) => x.fc.name === "complete_task");
+      if (completeCall && executed.length === 1) {
+        if (completeCall.result.ok) {
+          return {
+            reply: `Done, sir. I've checked off ${completeCall.result.completed} on your Tasks page.`,
+            needsReminderPermission: false,
+            pendingEmail: state.pendingEmail,
+            skipAutoExtract: true,
+          };
+        }
+        return {
+          reply: completeCall.result.error || "I couldn't find that open task, sir.",
+          needsReminderPermission: false,
+          pendingEmail: state.pendingEmail,
+          skipAutoExtract: true,
+        };
+      }
 
       const responseParts = executed.map(({ fc, result }) => ({
         functionResponse: {
@@ -1232,7 +1278,11 @@ export default {
           locale: req.locale || "en-IN",
         };
 
-        const snapshot = await getCachedSnapshot(env, ctx);
+        const wantsBriefing = /\b(brief(ing)?|brief me|my day|status report)\b/i.test(userQuery);
+        const [snapshot, activeReminders] = await Promise.all([
+          getCachedSnapshot(env, ctx),
+          wantsBriefing ? listAlexaReminders(alexaCtx).catch(() => null) : Promise.resolve(null),
+        ]);
         const memory = await getMemoryState(env, snapshot);
         const updatedHistory = [
           ...history.slice(-(MAX_SESSION_TURNS - 2)),
@@ -1249,7 +1299,8 @@ export default {
             ctx,
             snapshot,
             memory,
-            sessionAttributes.pendingEmail || null
+            sessionAttributes.pendingEmail || null,
+            activeReminders
           );
         } catch (err) {
           let msg;

@@ -259,6 +259,41 @@ function getSnapshot() {
   };
 }
 
+function completeTask(taskQuery) {
+  const q = String(taskQuery || "").trim().toLowerCase();
+  if (!q) return { ok: false, error: "Specify which task to mark as done." };
+
+  const folder = getOrCreateJarvisFolder();
+  const file = findDocInFolder(folder, "Tasks");
+  if (!file) {
+    return { ok: false, error: "Tasks page not found in Jarvis folder." };
+  }
+
+  const doc = DocumentApp.openById(file.getId());
+  const paragraphs = doc.getBody().getParagraphs();
+  const words = q.split(/\s+/).filter((w) => w.length > 1);
+
+  for (let i = 0; i < paragraphs.length; i++) {
+    const p = paragraphs[i];
+    const text = p.getText();
+    const trimmed = text.trim();
+    if (!trimmed || /^active tasks:?$/i.test(trimmed) || /^-?\s*\[x\]/i.test(trimmed)) {
+      continue;
+    }
+
+    const lower = trimmed.toLowerCase();
+    const matched = lower.includes(q) || (words.length > 0 && words.every((w) => lower.includes(w)));
+    if (matched) {
+      const cleanLabel = trimmed.replace(/^[-*•]\s*(\[\s*\]\s*)?/, "").trim();
+      p.setText(`- [x] ${cleanLabel}`);
+      doc.saveAndClose();
+      return { ok: true, completed: cleanLabel };
+    }
+  }
+
+  return { ok: false, error: `Could not find an open task matching "${taskQuery}".` };
+}
+
 function authorizeGmail() {
   Logger.log("Remaining daily email quota: " + MailApp.getRemainingDailyQuota());
   Logger.log("Unread inbox count: " + GmailApp.getInboxUnreadCount());
@@ -280,6 +315,8 @@ function doPost(e) {
         return jsonOut(getPage(body.name));
       case "update_page":
         return jsonOut(updatePage(body.name, body.mode, body.content));
+      case "complete_task":
+        return jsonOut(completeTask(body.query));
       case "search_drive":
         return jsonOut(searchDrive(body.query));
       case "get_calendar_events":
